@@ -1,16 +1,14 @@
 """The right-hand Upgrades panel: the BEST AE BUY box and the list of upgrade rows."""
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 import numpy as np
 
-from ..config import REF_WIDTH
+from .. import layout
 from ..ocr import Box
 from ..parsing import norm, strict_amount
 
-PANEL_X0 = 0.76      # the Upgrades panel starts at this fraction of the width
-BEST_BUY_Y0 = 0.72   # the Best AE Buy box lives in the bottom part of the panel
-SCROLLBAR_X = 0.943  # the list's scrollbar, as a fraction of the panel width
 GROUP_MARKERS = ("levelall", "particulate", "feedstock", "blackholeupgrades", "orbitaldebris")
 FEED_ORDER = ["dust", "sand", "gravel", "pebbles", "metalslugs", "scrapbundles", "cargocapsules",
               "meteoroids", "smallasteroids", "metallicasteroids", "carbonaceousasteroids"]
@@ -27,7 +25,9 @@ class Recommendation:
         return f"{self.source} / {self.stat} ({self.cost:,.0f} AE)"
 
     def same_item(self, other):
-        return (norm(self.source), norm(self.stat)) == (norm(other.source), norm(other.stat))
+        """Same upgrade, allowing for small OCR spelling slips ("OverchargeToleran" / "Overcharge Tolarans")."""
+        return all(SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.8
+                   for a, b in ((self.source, other.source), (self.stat, other.stat)))
 
     @property
     def is_feed_source(self):
@@ -52,20 +52,28 @@ class Panel:
 
     def scroll_arrow(self, down):
         """Centre of the list scrollbar's down (or up) arrow, in the thin strip right of the rows."""
-        s = (self.img.width if self.img is not None else REF_WIDTH) / REF_WIDTH
-        x = self.panel_x0 + self.width * SCROLLBAR_X
+        lay = self._layout()
+        s, x = lay.scale, lay.right_scroll_x
         return (x, self.list_bottom - 12.5 * s) if down else (x, self.list_top + 17 * s)
 
     def thumb(self, img=None):
         """(top, bottom) of the list scrollbar's thumb in `img` (default: this read's image), or None."""
-        return find_scroll_thumb(img if img is not None else self.img, self.panel_x0 + self.width * SCROLLBAR_X,
-                                 self.list_top, self.list_bottom)
+        img = img if img is not None else self.img
+        if img is None:
+            return None
+        return find_scroll_thumb(img, layout.for_img(img).right_scroll_x, self.list_top, self.list_bottom)
 
     def at_end(self, thumb, down):
         """True if the thumb sits against the bottom (or top) of its track: the list can't scroll further."""
-        w = self.img.width if self.img is not None else REF_WIDTH
-        t0, t1 = scroll_track(w, self.list_top, self.list_bottom)
-        return thumb[1] >= t1 - 3 if down else thumb[0] <= t0 + 3
+        s = self._layout().scale
+        t0, t1 = scroll_track(s, self.list_top, self.list_bottom)
+        tol = 6 * s   # the thumb stops a few pixels short of the arrows
+        return thumb[1] >= t1 - tol if down else thumb[0] <= t0 + tol
+
+    def _layout(self):
+        if self.img is not None:
+            return layout.for_img(self.img)
+        return layout.get(self.panel_x0 + self.width, self.list_bottom)   # no image: defaults
 
     def signature(self):
         """Text + rough position of solid labels in the list (ignores junk OCR'd from light streaks)."""
@@ -208,7 +216,7 @@ def find_gold_rows(img, label_x, top, bottom):
     if img is None or label_x is None:
         return []
     W, H = img.size
-    s = W / REF_WIDTH
+    s = layout.scale(img)
     x0, x1 = int(max(0, label_x - 26 * s)), int(label_x - 2 * s)
     y0, y1 = int(max(0, top)), int(min(H, bottom))
     if x1 <= x0 or y1 <= y0:
@@ -229,9 +237,8 @@ def find_gold_rows(img, label_x, top, bottom):
     return rows
 
 
-def scroll_track(img_width, top, bottom):
-    """(top, bottom) of the scrollbar track between its up and down arrows."""
-    s = img_width / REF_WIDTH
+def scroll_track(s, top, bottom):
+    """(top, bottom) of the scrollbar track between its up and down arrows (s = UI scale)."""
     return int(top + 20 * s), int(bottom - 15.5 * s)
 
 
@@ -241,8 +248,8 @@ def find_scroll_thumb(img, x, top, bottom):
     Returns (top, bottom) in window coordinates, or None when the list has no scrollbar."""
     if img is None:
         return None
-    s = img.width / REF_WIDTH
-    y0, y1 = scroll_track(img.width, top, bottom)
+    s = layout.scale(img)
+    y0, y1 = scroll_track(s, top, bottom)
     x0, x1 = int(x - 1.5 * s), int(x + 1.5 * s) + 1
     if y1 - y0 < 20 or x1 <= x0 or x1 > img.width:
         return None
@@ -269,7 +276,7 @@ class UpgradePanel:
 
     def read(self, img):
         W, H = img.size
-        x0 = int(W * PANEL_X0)
+        x0 = int(layout.for_img(img).right_x0)
         boxes = self.ocr.read(img.crop((x0, 0, W, H)), offset=(x0, 0))
         # list sits between the "1x 3x 5x MAX" row and "RUN MODIFIERS"
         mx = [b for b in boxes if norm(b.text) == "max"]
@@ -278,16 +285,24 @@ class UpgradePanel:
         bottom = min(b.y0 for b in rm) - 4 if rm else H * 0.79
         return Panel(boxes, top, bottom, x0, x0, W - x0, img)
 
-    def read_row_numbers(self, img, x, y):
-        """Digits of the price and 'Lv N/25' line around a price button, used to check a purchase went
-        through (both change when one does). Only digits, since the separator dot is read inconsistently."""
-        s = img.width / REF_WIDTH
+    def read_row(self, img, x, y):
+        """Read the price and 'Lv N - T1' line around a price button, used to check a purchase went through.
+        Returns (digits, level, price): all the digits (both numbers change when a purchase goes through;
+        only digits, since the separator dot is read inconsistently), the level N and the price, each None
+        if unreadable. The row's price reads more reliably than the Best AE Buy box, whose lightning icon
+        is often read as a leading "4"."""
+        s = layout.scale(img)
         box = (int(x - 50 * s), int(y - 12 * s), int(min(img.width, x + 55 * s)), int(y + 26 * s))
-        return re.sub(r"\D", "", "".join(b.text for b in self.ocr.read(img.crop(box))))
+        boxes = sorted(self.ocr.read(img.crop(box)), key=lambda b: b.cy)
+        text = " ".join(b.text for b in boxes)
+        m = re.search(r"L[vV]\s*(\d+)", text)
+        price = next((strict_amount(b.text) for b in boxes if strict_amount(b.text) is not None), None)
+        return re.sub(r"\D", "", text), (int(m.group(1)) if m else None), price
 
     def read_best_buy(self, img):
         """OCR only the small bottom-right area that holds the Best AE Buy box."""
         W, H = img.size
-        region = (int(W * PANEL_X0), int(H * BEST_BUY_Y0), W, H)
+        lay = layout.for_img(img)
+        region = (int(lay.right_x0), int(lay.best_buy_y0), W, H)
         boxes = self.ocr.read(img.crop(region), offset=region[:2])
         return read_best_buy(boxes, H, region[0], W - region[0])

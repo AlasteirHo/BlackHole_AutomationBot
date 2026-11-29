@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..config import REF_WIDTH
+from .. import layout
 from ..ocr import Box
 from ..parsing import norm, strict_amount
 
@@ -33,7 +33,7 @@ class ResearchScreen:
 
     def read(self, img):
         W, H = img.size
-        s = W / REF_WIDTH
+        s = layout.scale(img)
         boxes = self.ocr.read(img)
         view = ResearchView()
         header = next((b for b in boxes if norm(b.text) == "curvatureresearch" and b.cy < H * 0.12), None)
@@ -68,7 +68,7 @@ class ResearchScreen:
 
     def _available(self, img, boxes):
         W = img.width
-        s = W / REF_WIDTH
+        s = layout.scale(img)
         avail = next((b for b in boxes if "availabletospend" in norm(b.text)), None)
         if not avail:
             return None
@@ -96,7 +96,7 @@ class ResearchScreen:
                 if m:
                     price = strict_amount(m.group(2))
                 else:   # price may be split into its own box, or missed: read the whole button line
-                    s = W / REF_WIDTH
+                    s = layout.scale(img)
                     line = self.ocr.read_value(img.crop((int(b.x0), int(b.y0 - 3 * s),
                                                          int(min(W, b.x1 + 80 * s)), int(b.y1 + 3 * s))))
                     m = RESEARCH_BUY_RE.match(line.strip())

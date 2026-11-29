@@ -1,6 +1,7 @@
 """The middle of the screen, where collapse prompts and the Collapse button appear."""
 import re
 
+from .. import layout
 from ..ocr import Box
 
 COLLAPSE_BUTTON = re.compile(r"^(collapse(now)?|initiatecollapse|triggercollapse|manualcollapse|"
@@ -13,8 +14,7 @@ class CenterScreen:
 
     def read(self, img, scale=0.5):
         """OCR the middle of the screen (between the two side panels), at reduced resolution for speed."""
-        W, H = img.size
-        region = (int(W * 0.22), int(H * 0.08), int(W * 0.77), int(H * 0.98))
+        region = layout.for_img(img).region("center")
         crop = img.crop(region)
         if scale != 1 and crop.width * scale >= 600:
             crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))

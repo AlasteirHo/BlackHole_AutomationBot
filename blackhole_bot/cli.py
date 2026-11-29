@@ -21,12 +21,17 @@ def parse_args(argv=None):
     p.add_argument("--no-research", action="store_true", help="do not auto-buy Curvature Research")
     p.add_argument("--collapse", action="store_true",
                    help="also click the Collapse button (off by default: the game collapses by itself)")
-    p.add_argument("--debug", action="store_true", help="save annotated screenshots to ./debug")
+    p.add_argument("--recalibrate", action="store_true",
+                   help="find the screen layout again instead of using the one saved in layout.json")
+    p.add_argument("--debug", action="store_true", help="save troubleshooting screenshots to ./debug (off by default to spare the disk)")
     return p.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.debug:
+        from . import debug
+        debug.enable()   # only then are troubleshooting images written to debug/
     enable_dpi_awareness()
     from .bot import Bot   # imported after DPI awareness is set, before any window is touched
 

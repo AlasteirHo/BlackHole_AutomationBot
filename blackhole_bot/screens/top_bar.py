@@ -1,10 +1,8 @@
 """The resource bar at the top: Accretion Energy and Curvature."""
 import re
 
-from ..config import REF_WIDTH
+from .. import layout
 from ..parsing import norm, strict_amount
-
-TOP_BAR = (0.40, 0.00, 0.86, 0.14)   # region holding "ACCRETION ENERGY" and "CURVATURE" (fractions)
 
 
 class TopBar:
@@ -13,15 +11,21 @@ class TopBar:
 
     def read(self, img):
         """Return (accretion_energy, curvature); either may be None."""
-        W, H = img.size
-        l, t, r, b = TOP_BAR
-        region = (int(W * l), int(H * t), int(W * r), int(H * b))
+        region = layout.for_img(img).region("top_bar")
         boxes = self.ocr.read(img.crop(region), offset=region[:2])
         return self._value_under(img, boxes, "accretion"), self._value_under(img, boxes, "curvature")
 
+    def read_ae(self, img):
+        """Only the Accretion Energy, reading just the left part of the bar (cheaper than read())."""
+        lay = layout.for_img(img)
+        x0, y0, _, y1 = lay.region("top_bar")
+        region = (x0, y0, int(lay.ae_x1), y1)
+        boxes = self.ocr.read(img.crop(region), offset=region[:2])
+        return self._value_under(img, boxes, "accretion")
+
     def _value_under(self, img, boxes, key):
         W, H = img.size
-        s = W / REF_WIDTH
+        s = layout.scale(img)
         anchor = next((b for b in boxes if key in norm(b.text)), None)
         if not anchor:
             return None

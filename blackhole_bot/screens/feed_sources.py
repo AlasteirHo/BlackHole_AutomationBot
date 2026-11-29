@@ -1,13 +1,11 @@
 """The left-hand Feed Sources panel."""
 import re
 
-from ..config import REF_WIDTH
+from .. import layout
 from ..parsing import strict_amount
 from .upgrades import find_scroll_thumb
 
-LEFT_PANEL_X1 = 0.23     # the panel ends at this fraction of the width
-SCROLLBAR_X = 0.218      # the panel's scrollbar, as a fraction of the width
-ARROW_UP_Y, ARROW_DOWN_Y = 0.195, 0.977   # its up / down arrows, as fractions of the height
+NEED_TEXT = re.compile(r"need\s*[\d,.]+\s*[kmb]?\s*more", re.IGNORECASE)
 LOCKED_TEXT = re.compile(r"unlock the previous|^locked$", re.IGNORECASE)
 
 
@@ -17,8 +15,8 @@ class FeedSourcesPanel:
 
     def find_unlock(self, img):
         """Find a visible 'Unlock for N' button -> (cost, (x, y), boxes); cost and position are None if absent."""
-        W, H = img.size
-        region = (0, int(H * 0.12), int(W * LEFT_PANEL_X1), int(H * 0.97))
+        lay = layout.for_img(img)
+        region = (0, int(lay.left_y0), int(lay.left_x1), int(lay.left_y1))
         boxes = self.ocr.read(img.crop(region), offset=region[:2])
         for b in boxes:
             m = re.search(r"unlock\s*for\s*(.+)$", b.text, re.IGNORECASE)
@@ -29,6 +27,11 @@ class FeedSourcesPanel:
         return None, None, boxes
 
     @staticmethod
+    def needs_more(boxes, button_pos):
+        """True if the game shows 'Need N more energy' just above this unlock button (not affordable yet)."""
+        return any(NEED_TEXT.search(b.text) and 0 < button_pos[1] - b.cy < 120 for b in boxes)
+
+    @staticmethod
     def locked_visible(boxes):
         """True if a locked source ('LOCKED' / 'Unlock the previous feed source first') is on screen, which
         means the next one to unlock is further up the list."""
@@ -36,13 +39,20 @@ class FeedSourcesPanel:
 
     @staticmethod
     def scroll_arrow(img, down):
-        W, H = img.size
-        return W * SCROLLBAR_X, H * (ARROW_DOWN_Y if down else ARROW_UP_Y)
+        lay = layout.for_img(img)
+        return lay.left_scroll_x, (lay.left_arrow_down_y if down else lay.left_arrow_up_y)
+
+    @staticmethod
+    def middle(img):
+        """A point in the middle of the panel, for wheel scrolling."""
+        lay = layout.for_img(img)
+        return lay.left_x1 / 2, (lay.left_y0 + lay.left_y1) / 2
 
     @staticmethod
     def thumb(img):
         """(top, bottom) of the panel's scrollbar thumb, or None if the list doesn't scroll."""
-        W, H = img.size
-        s = W / REF_WIDTH
+        lay = layout.for_img(img)
+        s = lay.scale
         # find_scroll_thumb expects the list edges: the arrows sit 17 / 12.5 px inside them.
-        return find_scroll_thumb(img, W * SCROLLBAR_X, H * ARROW_UP_Y - 17 * s, H * ARROW_DOWN_Y + 12.5 * s)
+        return find_scroll_thumb(img, lay.left_scroll_x, lay.left_arrow_up_y - 17 * s,
+                                 lay.left_arrow_down_y + 12.5 * s)

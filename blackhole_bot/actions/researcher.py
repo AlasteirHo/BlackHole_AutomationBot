@@ -1,7 +1,7 @@
 import time
 
 from .. import debug
-from ..config import REF_WIDTH
+from .. import layout
 from ..logger import log
 from ..parsing import norm
 from ..screens import RESEARCH_SECTIONS, ResearchView
@@ -34,6 +34,9 @@ class Researcher:
             panel = self.upgrades.read(img)
             opener = next((b for b in panel.boxes if norm(b.text) == "curvatureresearch"), None) \
                 or next((b for b in panel.boxes if norm(b.text) == "open" and b.cy > img.height * 0.8), None)
+            spot = layout.for_img(img).research_button
+            if spot and not opener:
+                opener = type("Spot", (), {"cx": spot[0], "cy": spot[1]})   # calibrated position
             if not opener:
                 log("Research: could not find the Curvature Research button")
                 self.leftover = curv_seen
@@ -128,6 +131,6 @@ class Researcher:
             if not view.open:
                 return
             W = img.width
-            self.win.click(W - 34 * W / REF_WIDTH, view.header.cy + 2)   # the X in the top-right corner
+            self.win.click(W - 34 * layout.scale(img), view.header.cy + 2)   # the X in the top-right corner
             time.sleep(1.0)
         log("Research: could not close the research screen")

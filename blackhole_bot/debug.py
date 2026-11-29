@@ -1,4 +1,7 @@
-"""Troubleshooting pictures saved to the debug/ folder."""
+"""Troubleshooting pictures saved to the debug/ folder.
+
+Nothing is written unless the bot runs with --debug (enable() is called then), so a normal run does
+not keep writing images to the disk."""
 import os
 import time
 
@@ -6,15 +9,26 @@ from PIL import ImageDraw
 
 from .config import DEBUG_DIR
 
+ENABLED = False
+
+
+def enable():
+    global ENABLED
+    ENABLED = True
+
 
 def save_half(img, name):
     """Save a half-size copy of a capture as debug/<name>."""
+    if not ENABLED:
+        return
     os.makedirs(DEBUG_DIR, exist_ok=True)
     img.resize((img.width // 2, img.height // 2)).save(os.path.join(DEBUG_DIR, name))
 
 
 def save_annotated(img, panel, rec, target, tag):
     """Full capture with every OCR box, the list bounds and the click target drawn on it (--debug)."""
+    if not ENABLED:
+        return
     os.makedirs(DEBUG_DIR, exist_ok=True)
     im = img.copy()
     d = ImageDraw.Draw(im)
@@ -31,6 +45,8 @@ def save_annotated(img, panel, rec, target, tag):
 
 def save_sweep(step, img, panel):
     """Keep the frames of the latest failed search step (right panel only) for troubleshooting."""
+    if not ENABLED:
+        return
     try:
         os.makedirs(DEBUG_DIR, exist_ok=True)
         img.crop((int(panel.panel_x0), 0, img.width, img.height)).save(os.path.join(DEBUG_DIR, f"sweep_{step}.png"))

@@ -12,10 +12,10 @@ import win32con
 import win32gui
 import win32ui
 
+from . import layout
 from .config import EXE_KEYWORD
 from .logger import log
 
-PARK_X, PARK_Y = 0.86, 0.075   # empty spot right of the "UPGRADES" heading, used to park the background mouse
 
 
 def enable_dpi_awareness():
@@ -189,7 +189,7 @@ class GameWindow:
         thinks the pointer is still resting on whatever was last clicked or scrolled, and shows its
         tooltip, which can cover the tab buttons."""
         w, h = self.client_size()
-        _, _, _, tx, ty = self._points(w * PARK_X, h * PARK_Y)
+        _, _, _, tx, ty = self._points(*layout.get(w, h).park)
         win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF))
 
     def scroll(self, x, y, notches):

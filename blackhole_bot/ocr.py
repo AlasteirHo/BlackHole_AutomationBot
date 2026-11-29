@@ -36,7 +36,8 @@ class OcrReader:
             img = img.resize((img.width * scale, img.height * scale), Image.LANCZOS)
         arr = np.asarray(img.convert("RGB"))
         # The game's labels are faint, so accept lower-confidence detections than the default 0.5.
-        result, _ = self.ocr(arr, text_score=0.3, box_thresh=0.3)
+        # use_cls=False skips the text-rotation check: the game never shows rotated text (~10% faster).
+        result, _ = self.ocr(arr, use_cls=False, text_score=0.3, box_thresh=0.3)
         boxes = []
         for pts, text, _score in result or []:
             xs = [p[0] for p in pts]
@@ -50,7 +51,9 @@ class OcrReader:
         """Recognise one short line (e.g. a lone '2') without the detector, which misses single digits."""
         img = img.convert("RGB")
         img = img.resize((max(1, img.width * 3), max(1, img.height * 3)), Image.LANCZOS)
-        rec = getattr(self.ocr, "text_recognizer", None)
+        # The recogniser alone (no detector): ~7 ms. It is called text_rec in current RapidOCR versions;
+        # looking only for text_recognizer made every call fall back to the slow detector path (~400 ms).
+        rec = getattr(self.ocr, "text_rec", None) or getattr(self.ocr, "text_recognizer", None)
         if rec is not None:
             try:
                 res, _ = rec([np.ascontiguousarray(np.asarray(img)[:, :, ::-1])])

@@ -1,7 +1,7 @@
 import time
 
+from .. import debug
 from ..logger import log
-from ..screens import LEFT_PANEL_X1
 
 RETRY_SECONDS = 10.0   # wait this long before clicking an unlock that didn't go through again
 PEEK_NOTCHES = 4       # how far to scroll the left panel when looking for the unlock button
@@ -15,6 +15,7 @@ class FeedUnlocker:
         self.win = win
         self.feed_sources = feed_sources
         self.failed_cost, self.retry_at = None, 0.0
+        self.last_img = None   # last capture taken while checking an unlock
 
     def try_unlock(self, img, ae):
         """Returns True if it unlocked a feed source (checked on screen afterwards)."""
@@ -27,14 +28,16 @@ class FeedUnlocker:
             cost, pos, boxes = self.feed_sources.find_unlock(img)
             if cost is None:
                 return False
-        if ae is None or ae < cost:
-            return False
+        if ae is None or ae < cost or self.feed_sources.needs_more(boxes, pos):
+            return False   # the panel's "Need N more energy" wins over a misread AE in the top bar
         if cost == self.failed_cost and time.time() < self.retry_at:
             return False
         self.win.click(*pos)
-        if self._still_there(cost, pos, 0.4) or self._still_there(cost, pos, 0.6):
-            # Checked twice: a single read straight after the click can miss the button and look like
-            # success, which then got logged as an unlock that never happened.
+        # The button takes a moment to go after a successful click, so only look once it has had time to.
+        # Then check twice: a single read can miss the button and look like success.
+        if self._still_there(cost, pos, 0.8) or self._still_there(cost, pos, 0.5):
+            if self.last_img is not None:
+                debug.save_half(self.last_img, "unlock_failed.png")
             if cost != self.failed_cost:
                 log(f"Clicked 'Unlock for {cost:,.0f}' but it did not unlock; trying again in "
                     f"{RETRY_SECONDS:.0f} s")
@@ -47,7 +50,7 @@ class FeedUnlocker:
     def _still_there(self, cost, pos, wait):
         """After `wait` seconds, is the same 'Unlock for <cost>' button still in the same place?"""
         time.sleep(wait)
-        img = self.win.capture()
+        img = self.last_img = self.win.capture()
         if img is None:
             return False
         cost2, pos2, _ = self.feed_sources.find_unlock(img)
@@ -62,8 +65,7 @@ class FeedUnlocker:
         if before is None:
             return None                    # the list fits on screen: nothing to scroll
         down = not fs.locked_visible(boxes)
-        W, H = img.size
-        self.win.scroll(W * LEFT_PANEL_X1 / 2, H * 0.6, PEEK_NOTCHES if down else -PEEK_NOTCHES)
+        self.win.scroll(*fs.middle(img), PEEK_NOTCHES if down else -PEEK_NOTCHES)
         time.sleep(SCROLL_SETTLE)
         after = self.win.capture()
         if after is None:

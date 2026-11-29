@@ -2,17 +2,21 @@ import time
 from dataclasses import dataclass
 
 from .. import debug
-from ..config import MAX_SCROLL_STEPS, REF_WIDTH, SCROLL_SETTLE
+from .. import layout
+from ..config import MAX_SCROLL_STEPS, SCROLL_SETTLE
 from ..logger import log
 from ..parsing import norm
 from ..screens import find_gold_rows
 
 VERIFY_DELAY = 0.25     # seconds for the game to redraw a row after a click
+BURST_MAX = 5           # most clicks on one row in a burst (kept small: no need to hammer the button)
+BURST_RATIO = 2.0       # one click per this many times the item's cost in AE (levels get dearer as you buy)
+BURST_GAP = 0.05        # seconds between the clicks of a burst
 BLOCK_AFTER = 3         # clicks in a row that buy nothing before the bot pauses on that row
 BLOCK_SECONDS = 3.0     # how long it waits before trying that row again (often it just needs more AE)
 # Ways to scroll the upgrade list, tried in this order until one moves it.
 SCROLL_METHODS = ("wheel-top", "wheel-render", "scrollbar")
-NOTCH_PX = 87.0         # list pixels one wheel notch scrolls, at REF_WIDTH (first guess; learned while running)
+NOTCH_PX = 87.0         # list pixels one wheel notch scrolls, in reference pixels (first guess; learned while running)
 MAX_BURST = 8           # notches sent at once (the game drops bigger bursts)
 
 
@@ -53,6 +57,10 @@ class UpgradeBuyer:
         self.headings = {}        # label -> (tab, thumb top that brings it to the top of the list)
         self.current_tab = None   # tab the bot last clicked (None = unknown)
         self.notch_px = {}        # scroll method -> how far the thumb moves per notch, learned from scrolls
+        self.mode_set = False     # 1x buy mode selected (retried if the panel was hidden at startup)
+        self.ae = None            # latest AE read from the top bar (set by the bot every few seconds)
+        self.cost = None          # cost of the current recommendation
+        self.last_levels = 1      # levels bought by the last successful click / burst
 
     # -- setup ---------------------------------------------------------------- #
     def prepare(self):
@@ -68,6 +76,7 @@ class UpgradeBuyer:
         self.places.clear()
         self.headings.clear()
         self.notch_px.clear()
+        self.mode_set = False     # select 1x again in case the collapse reset it
 
     def snapshot(self):
         img = self.win.capture()
@@ -85,7 +94,7 @@ class UpgradeBuyer:
         if thumb is None:
             return
         ratio = (thumb[1] - thumb[0]) / max(1.0, panel.list_bottom - panel.list_top)
-        s = panel.img.width / REF_WIDTH
+        s = layout.scale(panel.img)
         for b in panel.boxes:
             name = norm(b.text)
             if panel.list_top <= b.cy <= panel.list_bottom and len(name) >= 4 and name.isalpha() \
@@ -103,10 +112,10 @@ class UpgradeBuyer:
         gold = find_gold_rows(img, lay.label_x, lay.top, lay.bottom)
         if len(gold) != 1:
             return False
-        y = gold[0] - 6 * img.width / REF_WIDTH
-        result = self._click_and_verify(img, lay.cost_x, y, "The highlighted upgrade")
+        y = gold[0] - 6 * layout.scale(img)
+        result = self._click_and_verify(img, lay.cost_x, y, "The highlighted upgrade", self.cost)
         if result == "bought":
-            self.quick_buys += 1
+            self.quick_buys += self.last_levels
             if time.time() - self.last_quick_log > 10:
                 log(f"Quick-bought {self.quick_buys} highlighted upgrades (total {self.bought})")
                 self.quick_buys, self.last_quick_log = 0, time.time()
@@ -120,9 +129,12 @@ class UpgradeBuyer:
         if str(rec) != str(self.last_rec):
             log(f"Best AE buy: {rec}")
             self.last_rec = rec
+        self.cost = rec.cost
         panel = self.upgrades.read(img)
         self.last_frame = (img, panel)
         self._note_headings(panel)
+        if not self.mode_set:
+            self._ensure_1x(panel)
         pos = self._find_target(rec, panel)
         if not pos and self.search_aborted:
             return False   # the pick changed while searching (e.g. the game's AUTO-BUY got it)
@@ -141,27 +153,46 @@ class UpgradeBuyer:
             frame, p2 = self.snapshot()
             if p2:
                 debug.save_annotated(frame, p2, rec, pos, "buy")
-        result = self._click_and_verify(frame, pos[0], pos[1], str(rec))
+        result = self._click_and_verify(frame, pos[0], pos[1], str(rec), rec.cost)
         if result == "bought":
-            log(f"Bought {rec}  (#{self.bought})")
+            extra = f", {self.last_levels} levels" if self.last_levels > 1 else ""
+            log(f"Bought {rec}  (#{self.bought}{extra})")
             return True
         if result == "waiting":
             time.sleep(0.5)
         return False
 
-    def _click_and_verify(self, img, x, y, label):
-        """Click a price button and check the game took it.
+    def _clicks_for(self, cost):
+        """How many times to click: once normally, more when AE has piled up far beyond the cost.
+        Clicks the game can't afford do nothing, so a misread AE only wastes a fraction of a second."""
+        if not self.ae or not cost or cost <= 0:
+            return 1
+        return max(1, min(BURST_MAX, int(self.ae / (cost * BURST_RATIO))))
+
+    def _click_and_verify(self, img, x, y, label, cost=None):
+        """Click a price button (several times in a burst when AE has piled up) and check the game took it.
         Returns 'bought', 'failed' (clicked, nothing changed) or 'waiting' (paused on this row)."""
-        before = self.upgrades.read_row_numbers(img, x, y)
+        before, lv_before, row_price = self.upgrades.read_row(img, x, y)
+        cost = row_price or cost
         key = (round(x / 10), round(y / 10), before)
         if key == self.blocked_key and time.time() < self.blocked_until:
             return "waiting"
-        self.win.click(x, y)
+        clicks = self._clicks_for(cost)
+        for i in range(clicks):
+            if i:
+                time.sleep(BURST_GAP)
+            self.win.click(x, y)
         time.sleep(VERIFY_DELAY)
         after_img = self.win.capture()
-        after = self.upgrades.read_row_numbers(after_img, x, y) if after_img is not None else before
+        after, lv_after, _ = self.upgrades.read_row(after_img, x, y) if after_img is not None else (before, None, None)
         if after != before:
-            self.bought += 1
+            levels = 1
+            if lv_before is not None and lv_after is not None and 0 < lv_after - lv_before <= clicks:
+                levels = lv_after - lv_before
+            self.last_levels = levels
+            self.bought += levels
+            if self.ae and cost:
+                self.ae = max(0.0, self.ae - cost * levels)   # rough until the next top-bar read
             self.fail_key, self.fails = None, 0
             return "bought"
         self.fails = self.fails + 1 if key == self.fail_key else 1
@@ -284,7 +315,10 @@ class UpgradeBuyer:
             sig = self._position(panel)
             if sig == last:
                 # Either the bottom of the list, or this way of scrolling isn't getting through.
-                if not retested:
+                # The scrollbar tells which: only re-test the ways of scrolling if it isn't at the bottom.
+                thumb = panel.thumb()
+                at_bottom = thumb is not None and panel.at_end(thumb, down=True)
+                if not retested and not at_bottom:
                     retested = True
                     method = self.scroll_method
                     self._choose_scroll_method(panel)
@@ -381,7 +415,7 @@ class UpgradeBuyer:
         for _ in range(10):
             # Wheel: the thumb moves (list pixels scrolled) x (thumb length / visible list height).
             # Scrollbar arrows move it further per "notch" (3 clicks); both are learned as the bot runs.
-            s = panel.img.width / REF_WIDTH if panel.img is not None else 1.0
+            s = layout.scale(panel.img) if panel.img is not None else 1.0
             guess = NOTCH_PX * s * (cur[1] - cur[0]) / max(1.0, panel.list_bottom - panel.list_top)
             per = self.notch_px.get(self.scroll_method) or guess
             n = round((target - cur[0]) / per)
@@ -442,6 +476,15 @@ class UpgradeBuyer:
 
     # -- small helpers -------------------------------------------------------- #
     def _click_tab(self, panel, name):
+        # The calibrated position works even when a tooltip covers the label.
+        img = panel.img if panel.img is not None else self.last_frame[0]
+        lay = layout.for_img(img) if img is not None else None
+        spot = (lay.feed_tab if name == "feed sources" else lay.black_hole_tab) if lay else None
+        if spot:
+            self.win.click(*spot)
+            time.sleep(SCROLL_SETTLE)
+            self.current_tab = name
+            return True
         b = panel.find_tab(name)
         if not b:
             # A hover tooltip can cover the tab buttons: wait for it to go and read the panel again.
@@ -459,14 +502,20 @@ class UpgradeBuyer:
         """Select the 1x buy mode. OCR often misses the small '1×' label, so when it isn't read the
         button is found one step left of '3x' (the buttons are evenly spaced: 1x 3x 5x MAX)."""
         b = panel.find_box(r"[1lI]\s*[x×X]")
-        if b:
+        spot = layout.for_img(panel.img).mode_1x if panel.img is not None else None
+        if spot:
+            x, y = spot                       # calibrated
+        elif b:
             x, y = b.cx, b.cy
         else:
             b3, b5 = panel.find_box(r"3\s*[x×X]"), panel.find_box(r"5\s*[x×X]")
             if not (b3 and b5):
-                log("Could not find the buy-mode buttons; make sure 1x is selected")
+                if not getattr(self, "_mode_warned", False):
+                    self._mode_warned = True
+                    log("Could not find the buy-mode buttons yet (another screen may be open); will retry")
                 return
             x, y = b3.cx - (b5.cx - b3.cx), b3.cy
         self.win.click(x, y)
         time.sleep(0.15)
+        self.mode_set = True
         log(f"Selected 1x buy mode (clicked at {x:.0f},{y:.0f})")
