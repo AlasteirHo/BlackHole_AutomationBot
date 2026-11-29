@@ -169,16 +169,18 @@ The game picks the best-value upgrade itself and shows it in the **BEST AE BUY**
 
 ### 4. Unlocking feed sources (`FeedUnlocker`)
 
-A new feed source is worth more than one upgrade level, so unlocking comes first. The bot reads the left Feed Sources panel for an `Unlock for N` button. If your AE is at least `N`, it clicks it, then checks the button has gone. If it's still there, the bot logs that the unlock didn't go through and waits 30 seconds before trying again. If no unlock button is visible, the next source to unlock has scrolled out of view. On each check (every 5 seconds) the bot scrolls the left panel a few notches towards it: up if locked sources (`LOCKED`, "Unlock the previous feed source first") are showing, because the button sits above them, otherwise down. If the wheel doesn't move the panel, it clicks the panel's scrollbar arrows instead.
+A new feed source is worth more than one upgrade level, so unlocking comes first. The bot reads the left Feed Sources panel for an `Unlock for N` button. If your AE is at least `N`, it clicks it, then checks twice that the button has gone. If it's still there, the bot logs that the unlock didn't go through and waits 10 seconds before trying again. If no unlock button is visible, the next source to unlock has scrolled out of view. On each check (every 5 seconds) the bot scrolls the left panel a few notches towards it: up if locked sources (`LOCKED`, "Unlock the previous feed source first") are showing, because the button sits above them, otherwise down. If the wheel doesn't move the panel, it clicks the panel's scrollbar arrows instead.
 
 ### 5. Curvature Research (`Researcher`)
 
 Research is checked when the Curvature in the top bar is higher than what was left after the last visit. That value is saved in `state.json`, so it survives restarts. On each visit the bot:
 
-1. Clicks **Curvature Research** and reads "N available to spend". If that number is a single digit, which the OCR often misses, it re-reads just that spot.
+1. Clicks **Curvature Research** (unless it's already open, for example because the bot was stopped mid-visit) and reads "N available to spend". It uses the number the text reader finds next to that label. Only if there is none, which happens with a lone single digit, it re-reads just that spot.
 2. Goes through each section tab: All, Array Architecture, Horizon Physics, Collapse Engineering, Operations. On each tab it reads the cost labels on the map (`N Curvature`) and clicks the cheapest item it can afford and hasn't tried yet.
 3. Reads the details panel. The **Purchase for N** button only appears when you can afford the item. If the description is long, the button can be below the edge, so the bot scrolls the panel down. It checks the real price on the button before clicking, and skips items that cost more than you have.
-4. Repeats while something still fits (up to 10 buys per section), then closes the screen with the X in the top-right corner and saves the Curvature left over.
+4. Repeats while something still fits (up to 10 buys per section), then closes the screen with the X in the top-right corner and saves the Curvature left over. If it bought nothing, it saves the top bar's value instead when that's higher. That way a misread can't send it straight back in a loop (a misread "28" as "2" once made it reopen Research every few seconds and stop buying upgrades).
+
+If the bot starts while the research screen is open, the top bar is hidden. In that case it finishes the visit, which closes the screen.
 
 ### 6. Collapse screens (`CollapseHandler`)
 

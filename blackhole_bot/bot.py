@@ -68,6 +68,11 @@ class Bot:
         if not self.args.no_research and self.researcher.wants_visit(curv):
             self.researcher.visit(curv)
             return True
+        if ae is None and curv is None and self.researcher.is_open(img):
+            # The top bar is hidden because Curvature Research was left open (e.g. the bot was stopped
+            # mid-visit): finish the visit, which closes it again.
+            self.researcher.visit(0.0)
+            return True
         if self._handle_prompt(img):
             return True
         if self.args.collapse and self.collapse.try_collapse(img):

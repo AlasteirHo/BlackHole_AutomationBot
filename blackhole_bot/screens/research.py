@@ -72,21 +72,19 @@ class ResearchScreen:
         avail = next((b for b in boxes if "availabletospend" in norm(b.text)), None)
         if not avail:
             return None
-        if not re.search(r"\d", avail.text):
-            # the number left of the label is often a single digit the detector misses: read it directly
-            text = self.ocr.read_value(img.crop((int(avail.x0 - 24 * s), int(avail.y0 - 3 * s),
-                                                 int(avail.x0 - 2 * s), int(avail.y1 + 3 * s))))
-            val = strict_amount(re.sub(r"^[oO]$", "0", text.replace(" ", "")))
-            if val is not None:
-                return val
         inline = re.match(r"^[^\d]*(\d+(?:\.\d+)?\s*[KkMm]?)\s*available", avail.text, re.IGNORECASE)
         if inline:
             return strict_amount(inline.group(1))
-        left = [b for b in boxes if b.x1 <= avail.x0 + 4 and abs(b.cy - avail.cy) < 12
-                and strict_amount(b.text) is not None]
+        # A number the detector found just left of the label. This must come before the direct read
+        # below: that one used to crop only one digit wide and read "28" as "2".
+        left = [b for b in boxes if b.x1 <= avail.x0 + 4 and avail.x0 - b.x1 < 40 * s
+                and abs(b.cy - avail.cy) < 12 * s and strict_amount(b.text) is not None]
         if left:
             return strict_amount(max(left, key=lambda b: b.x1).text)
-        return None
+        # The detector often misses a lone single digit: read that digit's strip left of the label directly.
+        text = self.ocr.read_value(img.crop((int(avail.x0 - 24 * s), int(avail.y0 - 3 * s),
+                                             int(avail.x0 - 2 * s), int(avail.y1 + 3 * s))))
+        return strict_amount(re.sub(r"^[oO]$", "0", text.replace(" ", "")))
 
     def _buy_button(self, img, boxes):
         W = img.width

@@ -21,21 +21,26 @@ class Researcher:
         """Visit research when Curvature has gone up since the last visit (e.g. after a collapse)."""
         return curvature is not None and curvature > 0 and curvature > self.leftover
 
+    def is_open(self, img):
+        """True if the Curvature Research screen is showing."""
+        return self.research_screen.read(img).open
+
     def visit(self, curv_seen=0.0):
         """Open Curvature Research and buy every item whose cost <= Curvature available."""
-        img = self.win.capture()
+        img, view = self._snapshot()
         if img is None:
             return
-        panel = self.upgrades.read(img)
-        opener = next((b for b in panel.boxes if norm(b.text) == "curvatureresearch"), None) \
-            or next((b for b in panel.boxes if norm(b.text) == "open" and b.cy > img.height * 0.8), None)
-        if not opener:
-            log("Research: could not find the Curvature Research button")
-            self.leftover = curv_seen
-            return
-        self.win.click(opener.cx, opener.cy)
-        time.sleep(1.5)
-        img, view = self._snapshot()
+        if not view.open:   # not already open (it can be, e.g. after the bot was stopped mid-visit)
+            panel = self.upgrades.read(img)
+            opener = next((b for b in panel.boxes if norm(b.text) == "curvatureresearch"), None) \
+                or next((b for b in panel.boxes if norm(b.text) == "open" and b.cy > img.height * 0.8), None)
+            if not opener:
+                log("Research: could not find the Curvature Research button")
+                self.leftover = curv_seen
+                return
+            self.win.click(opener.cx, opener.cy)
+            time.sleep(1.5)
+            img, view = self._snapshot()
         if not view.open:
             log("Research: screen did not open")
             self.leftover = curv_seen   # don't retry until Curvature changes
@@ -52,6 +57,11 @@ class Researcher:
         finally:
             self._close()
         self.leftover = available if available is not None else curv_seen
+        if not spent_any:
+            # Nothing bought: don't come back until the top bar shows more than it does now. Without this,
+            # a misread on the research screen (e.g. "28" read as "2") made the bot reopen it every few
+            # seconds and stop buying upgrades altogether.
+            self.leftover = max(self.leftover, curv_seen or 0.0)
         self.state.save(research_leftover=self.leftover)
         if not spent_any:
             log("Research: nothing affordable right now")
