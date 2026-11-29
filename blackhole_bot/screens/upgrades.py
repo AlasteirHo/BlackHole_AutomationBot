@@ -10,6 +10,7 @@ from ..parsing import norm, strict_amount
 
 PANEL_X0 = 0.76      # the Upgrades panel starts at this fraction of the width
 BEST_BUY_Y0 = 0.72   # the Best AE Buy box lives in the bottom part of the panel
+SCROLLBAR_X = 0.943  # the list's scrollbar, as a fraction of the panel width
 GROUP_MARKERS = ("levelall", "particulate", "feedstock", "blackholeupgrades", "orbitaldebris")
 FEED_ORDER = ["dust", "sand", "gravel", "pebbles", "metalslugs", "scrapbundles", "cargocapsules",
               "meteoroids", "smallasteroids", "metallicasteroids", "carbonaceousasteroids"]
@@ -48,6 +49,23 @@ class Panel:
     @property
     def list_middle(self):
         return self.list_left + self.width / 2, (self.list_top + self.list_bottom) / 2
+
+    def scroll_arrow(self, down):
+        """Centre of the list scrollbar's down (or up) arrow, in the thin strip right of the rows."""
+        s = (self.img.width if self.img is not None else REF_WIDTH) / REF_WIDTH
+        x = self.panel_x0 + self.width * SCROLLBAR_X
+        return (x, self.list_bottom - 12.5 * s) if down else (x, self.list_top + 17 * s)
+
+    def thumb(self, img=None):
+        """(top, bottom) of the list scrollbar's thumb in `img` (default: this read's image), or None."""
+        return find_scroll_thumb(img if img is not None else self.img, self.panel_x0 + self.width * SCROLLBAR_X,
+                                 self.list_top, self.list_bottom)
+
+    def at_end(self, thumb, down):
+        """True if the thumb sits against the bottom (or top) of its track: the list can't scroll further."""
+        w = self.img.width if self.img is not None else REF_WIDTH
+        t0, t1 = scroll_track(w, self.list_top, self.list_bottom)
+        return thumb[1] >= t1 - 3 if down else thumb[0] <= t0 + 3
 
     def signature(self):
         """Text + rough position of solid labels in the list (ignores junk OCR'd from light streaks)."""
@@ -144,8 +162,16 @@ class Panel:
 
 def read_best_buy(boxes, H, panel_x0, width):
     """Parse the BEST AE BUY box out of OCR boxes: the first two words under the heading and the cost."""
-    research = next((b for b in boxes if norm(b.text) == "research"), None)
-    anchor = next((b for b in boxes if "bestae" in norm(b.text)), None) or research
+    # The RESEARCH heading beside the box marks its right edge. The panel's description text can also
+    # end in a lone "research." line near the top, so only a RESEARCH on the heading's row counts.
+    researches = [b for b in boxes if norm(b.text) == "research"]
+    anchor = next((b for b in boxes if "bestae" in norm(b.text)), None)
+    if anchor:
+        tol = max(12.0, anchor.y1 - anchor.y0)
+        research = next((b for b in researches if abs(b.cy - anchor.cy) < tol), None)
+    else:
+        research = max(researches, key=lambda b: b.cy, default=None)   # the heading is the lowest one
+        anchor = research
     if not anchor:
         return None
     right_limit = research.x0 - 5 if research else panel_x0 + width * 0.5
@@ -203,6 +229,38 @@ def find_gold_rows(img, label_x, top, bottom):
     return rows
 
 
+def scroll_track(img_width, top, bottom):
+    """(top, bottom) of the scrollbar track between its up and down arrows."""
+    s = img_width / REF_WIDTH
+    return int(top + 20 * s), int(bottom - 15.5 * s)
+
+
+def find_scroll_thumb(img, x, top, bottom):
+    """The list scrollbar's thumb: the longest blue-grey run in the scrollbar column between its two
+    arrows. Its position tells how far the list is scrolled, from pixels only (no OCR).
+    Returns (top, bottom) in window coordinates, or None when the list has no scrollbar."""
+    if img is None:
+        return None
+    s = img.width / REF_WIDTH
+    y0, y1 = scroll_track(img.width, top, bottom)
+    x0, x1 = int(x - 1.5 * s), int(x + 1.5 * s) + 1
+    if y1 - y0 < 20 or x1 <= x0 or x1 > img.width:
+        return None
+    a = np.asarray(img.crop((x0, y0, x1, y1)).convert("RGB")).astype(int).mean(axis=1)
+    on = list((a[:, 2] > 40) & (a[:, 2] > a[:, 0] + 15)) + [False]
+    best, start = None, None
+    for i, v in enumerate(on):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            if best is None or i - start > best[1] - best[0]:
+                best = (start, i)
+            start = None
+    if best is None or best[1] - best[0] < 15 * s:
+        return None
+    return y0 + best[0], y0 + best[1]
+
+
 class UpgradePanel:
     """Reads the right-hand Upgrades panel."""
 
@@ -219,6 +277,13 @@ class UpgradePanel:
         top = max(b.y1 for b in mx) + 4 if mx else H * 0.34
         bottom = min(b.y0 for b in rm) - 4 if rm else H * 0.79
         return Panel(boxes, top, bottom, x0, x0, W - x0, img)
+
+    def read_row_numbers(self, img, x, y):
+        """Digits of the price and 'Lv N/25' line around a price button, used to check a purchase went
+        through (both change when one does). Only digits, since the separator dot is read inconsistently."""
+        s = img.width / REF_WIDTH
+        box = (int(x - 50 * s), int(y - 12 * s), int(min(img.width, x + 55 * s)), int(y + 26 * s))
+        return re.sub(r"\D", "", "".join(b.text for b in self.ocr.read(img.crop(box))))
 
     def read_best_buy(self, img):
         """OCR only the small bottom-right area that holds the Best AE Buy box."""

@@ -4,7 +4,16 @@ from dataclasses import dataclass
 from .. import debug
 from ..config import MAX_SCROLL_STEPS, REF_WIDTH, SCROLL_SETTLE
 from ..logger import log
+from ..parsing import norm
 from ..screens import find_gold_rows
+
+VERIFY_DELAY = 0.25     # seconds for the game to redraw a row after a click
+BLOCK_AFTER = 3         # clicks in a row that buy nothing before the bot pauses on that row
+BLOCK_SECONDS = 3.0     # how long it waits before trying that row again (often it just needs more AE)
+# Ways to scroll the upgrade list, tried in this order until one moves it.
+SCROLL_METHODS = ("wheel-top", "wheel-render", "scrollbar")
+NOTCH_PX = 87.0         # list pixels one wheel notch scrolls, at REF_WIDTH (first guess; learned while running)
+MAX_BURST = 8           # notches sent at once (the game drops bigger bursts)
 
 
 @dataclass
@@ -17,7 +26,12 @@ class ListLayout:
 
 
 class UpgradeBuyer:
-    """Buys the game's Best AE Buy: finds its row in the Upgrades list and clicks the price once (1x mode)."""
+    """Buys the game's Best AE Buy: finds its row in the Upgrades list and clicks the price once (1x mode).
+
+    Every click is checked: a purchase only counts when the row's price / level changes. If the game
+    won't sell the recommended upgrade, the bot stops clicking it for a while instead of buying something
+    else, because it always follows the game's recommendation.
+    """
 
     def __init__(self, win, upgrades, save_debug=False):
         self.win = win
@@ -31,18 +45,29 @@ class UpgradeBuyer:
         self.last_quick_log = 0.0
         self.search_aborted = False
         self.last_rec = None
+        self.scroll_method = SCROLL_METHODS[0]
+        self.fail_key, self.fails = None, 0          # row that was clicked without effect, and how often
+        self.blocked_key, self.blocked_until = None, 0.0
+        self.warned_key = None
+        self.places = {}          # (source, stat) -> (tab, scrollbar thumb top) where that row was last found
+        self.headings = {}        # label -> (tab, thumb top that brings it to the top of the list)
+        self.current_tab = None   # tab the bot last clicked (None = unknown)
+        self.notch_px = {}        # scroll method -> how far the thumb moves per notch, learned from scrolls
 
     # -- setup ---------------------------------------------------------------- #
     def prepare(self):
-        """Select 1x buy mode and find out which window accepts wheel scrolling."""
+        """Select 1x buy mode and find a way to scroll the list."""
         img, panel = self.snapshot()
         if panel:
             self._ensure_1x(panel)
-            self._scroll_self_test(panel)
+            self._choose_scroll_method(panel)
 
     def forget_layout(self):
         """The list may look different after a collapse: learn it again on the next OCR buy."""
         self.layout = None
+        self.places.clear()
+        self.headings.clear()
+        self.notch_px.clear()
 
     def snapshot(self):
         img = self.win.capture()
@@ -50,12 +75,28 @@ class UpgradeBuyer:
             return None, None
         panel = self.upgrades.read(img)
         self.last_frame = (img, panel)
+        self._note_headings(panel)
         return img, panel
+
+    def _note_headings(self, panel):
+        """Remember where every label in this read sits in the scrolled list, so a row in a group the bot
+        has seen (e.g. 'Gravel', 'Accretion') can be scrolled to directly. Costs no extra OCR."""
+        thumb = panel.thumb() if panel is not None and self.current_tab else None
+        if thumb is None:
+            return
+        ratio = (thumb[1] - thumb[0]) / max(1.0, panel.list_bottom - panel.list_top)
+        s = panel.img.width / REF_WIDTH
+        for b in panel.boxes:
+            name = norm(b.text)
+            if panel.list_top <= b.cy <= panel.list_bottom and len(name) >= 4 and name.isalpha() \
+                    and name not in ("mass", "rate", "yield", "levelall"):
+                # thumb position that puts this label just below the top edge of the list
+                self.headings[name] = (self.current_tab, thumb[0] + (b.cy - panel.list_top - 20 * s) * ratio)
 
     # -- buying --------------------------------------------------------------- #
     def quick_buy(self, img):
         """Fastest path: if the game's gold highlight bar is on screen, click that row's price straight
-        from the pixels, with no text reading at all. Returns True if it clicked."""
+        from the pixels. Returns True if it handled this frame (bought, tried, or is waiting)."""
         if not self.layout:
             return False
         lay = self.layout
@@ -63,21 +104,25 @@ class UpgradeBuyer:
         if len(gold) != 1:
             return False
         y = gold[0] - 6 * img.width / REF_WIDTH
-        self.win.click(lay.cost_x, y)
-        self.bought += 1
-        self.quick_buys += 1
-        if time.time() - self.last_quick_log > 10:
-            log(f"Quick-bought {self.quick_buys} highlighted upgrades (total {self.bought})")
-            self.quick_buys, self.last_quick_log = 0, time.time()
+        result = self._click_and_verify(img, lay.cost_x, y, "The highlighted upgrade")
+        if result == "bought":
+            self.quick_buys += 1
+            if time.time() - self.last_quick_log > 10:
+                log(f"Quick-bought {self.quick_buys} highlighted upgrades (total {self.bought})")
+                self.quick_buys, self.last_quick_log = 0, time.time()
+        elif result == "waiting":
+            time.sleep(0.5)
         return True
 
     def buy(self, rec, img):
-        """Find the recommended row (scrolling / switching tabs if needed) and click its price."""
+        """Find the recommended row (scrolling / switching tabs if needed) and click its price.
+        Returns True only if the purchase went through."""
         if str(rec) != str(self.last_rec):
             log(f"Best AE buy: {rec}")
             self.last_rec = rec
         panel = self.upgrades.read(img)
         self.last_frame = (img, panel)
+        self._note_headings(panel)
         pos = self._find_target(rec, panel)
         if not pos and self.search_aborted:
             return False   # the pick changed while searching (e.g. the game's AUTO-BUY got it)
@@ -87,34 +132,64 @@ class UpgradeBuyer:
             if img is not None:   # keep a picture of the failure for troubleshooting
                 debug.save_half(img, "not_found_%d.png" % (int(time.time()) % 5))
             return False
-        _, cur = self.last_frame
+        frame, cur = self.last_frame
         if cur is not None:
             lx = cur.label_column_x()
             if lx is not None:   # remember the list geometry for the pixel-only fast path
                 self.layout = ListLayout(lx, cur.list_top, cur.list_bottom, pos[0])
         if self.save_debug:
-            img, p2 = self.snapshot()
+            frame, p2 = self.snapshot()
             if p2:
-                debug.save_annotated(img, p2, rec, pos, "buy")
-        self.win.click(*pos)
-        self.bought += 1
-        log(f"Bought {rec}  (#{self.bought})")
-        return True
+                debug.save_annotated(frame, p2, rec, pos, "buy")
+        result = self._click_and_verify(frame, pos[0], pos[1], str(rec))
+        if result == "bought":
+            log(f"Bought {rec}  (#{self.bought})")
+            return True
+        if result == "waiting":
+            time.sleep(0.5)
+        return False
+
+    def _click_and_verify(self, img, x, y, label):
+        """Click a price button and check the game took it.
+        Returns 'bought', 'failed' (clicked, nothing changed) or 'waiting' (paused on this row)."""
+        before = self.upgrades.read_row_numbers(img, x, y)
+        key = (round(x / 10), round(y / 10), before)
+        if key == self.blocked_key and time.time() < self.blocked_until:
+            return "waiting"
+        self.win.click(x, y)
+        time.sleep(VERIFY_DELAY)
+        after_img = self.win.capture()
+        after = self.upgrades.read_row_numbers(after_img, x, y) if after_img is not None else before
+        if after != before:
+            self.bought += 1
+            self.fail_key, self.fails = None, 0
+            return "bought"
+        self.fails = self.fails + 1 if key == self.fail_key else 1
+        self.fail_key = key
+        if self.fails >= BLOCK_AFTER:
+            self.blocked_key, self.blocked_until = key, time.time() + BLOCK_SECONDS
+            self.fails = 0
+            if key != self.warned_key:
+                self.warned_key = key
+                log(f"{label} did not buy after {BLOCK_AFTER} clicks (not enough AE yet, or the game won't sell it now). "
+                    f"Trying again every {BLOCK_SECONDS:.0f} s until it buys or the recommendation changes.")
+        return "failed"
 
     # -- finding the row ------------------------------------------------------ #
     def _find_target(self, rec, panel):
         """Return click position of the recommended row, scrolling / switching tabs only if needed."""
-        status, pos = panel.locate(rec)
-        if status == "found":
-            return pos                       # fast path: already on screen, no extra capture
-        if status == "down":                 # its group is visible, row is just below
-            self.win.scroll(*panel.list_middle, 1)
-            time.sleep(SCROLL_SETTLE)
-            img, panel = self.snapshot()
-            if panel is None:
-                return None
-            status, pos = panel.locate(rec)
-            if status == "found":
+        key = (norm(rec.source), norm(rec.stat))
+        pos = self._find_on_tab(rec, panel)
+        if pos:
+            self._remember(key)
+            return pos
+        # Seen this row before, or at least its group heading: go straight there.
+        place = self.places.get(key) or next(
+            (self.headings[k] for k in key if k in self.headings and k not in ("mass", "rate", "yield")), None)
+        if place:
+            pos = self._go_to_place(rec, place, panel)
+            if pos:
+                self._remember(key)
                 return pos
         if rec.is_feed_source:
             self.tab_order = ["feed sources", "black hole"]
@@ -125,25 +200,61 @@ class UpgradeBuyer:
         for tab in self.tab_order:
             if self.search_aborted:
                 return None
-            if cur is None:
-                img, cur = self.snapshot()
-            if cur is None or not self._click_tab(cur, tab):
-                cur = None
-                continue
+            if tab == self.current_tab and cur is not None:
+                tab_panel = cur                  # already on this tab: no need to click it again
+            else:
+                if cur is None:
+                    img, cur = self.snapshot()
+                if cur is None or not self._click_tab(cur, tab):
+                    cur = None
+                    continue
+                img, tab_panel = self.snapshot()
+                if tab_panel is None:
+                    return None
             cur = None
+            status, pos = tab_panel.locate(rec)
+            if status != "found":
+                pos = self._sweep(rec, tab_panel)
+            if pos:
+                self._remember(key)
+                return pos
+        return None
+
+    def _find_on_tab(self, rec, panel):
+        """The row on the current screen, or one notch below it."""
+        status, pos = panel.locate(rec)
+        if status == "found":
+            return pos                       # fast path: already on screen, no extra capture
+        if status in ("down", "up"):         # its group is visible, the row is just past the edge
+            self._scroll(panel, 1 if status == "down" else -1)
+            self._settle(panel)
             img, panel = self.snapshot()
             if panel is None:
                 return None
             status, pos = panel.locate(rec)
-            if status != "found":
-                pos = self._sweep(rec, panel)
-            if pos:
+            if status == "found":
                 return pos
         return None
 
+    def _go_to_place(self, rec, place, panel):
+        """Switch to the tab and scroll to the thumb position where this row was found last time."""
+        tab, top = place
+        if tab != self.current_tab and not self._click_tab(panel, tab):
+            return None
+        p = self._jump(panel, top)
+        if p is None:
+            return None
+        return self._find_on_tab(rec, p)
+
+    def _remember(self, key):
+        """Note the tab and scroll position of the list read where the row was just found."""
+        panel = self.last_frame[1]
+        thumb = panel.thumb() if panel is not None else None
+        if self.current_tab is not None and thumb is not None:
+            self.places[key] = (self.current_tab, thumb[0])
+
     def _sweep(self, rec, panel):
         """Scroll the current tab from the top down looking for the row."""
-        mid_x, mid_y = panel.list_middle
         top_panel = self._scroll_to_top(panel)
         if top_panel is not None:
             status, pos = top_panel.locate(rec)
@@ -152,42 +263,59 @@ class UpgradeBuyer:
             if top_panel.img is not None:
                 debug.save_sweep("top", top_panel.img, top_panel)
         last = None
+        retested = False
         for step in range(MAX_SCROLL_STEPS):
-            img, panel = self.snapshot()
-            if panel is None:
-                return None
-            status, pos = panel.locate(rec)
-            if status == "found":
-                return pos
+            if step == 0 and top_panel is not None:
+                img, panel = top_panel.img, top_panel     # just read at the top: no need to read again
+                status = None
+            else:
+                img, panel = self.snapshot()
+                if panel is None:
+                    return None
+                status, pos = panel.locate(rec)
+                if status == "found":
+                    return pos
             if self._pick_changed(panel, rec):
                 self.search_aborted = True
                 return None
             debug.save_sweep(step, img, panel)
-            sig = panel.signature()
+            if status is None:
+                status, _ = panel.locate(rec)
+            sig = self._position(panel)
             if sig == last:
-                log(f"Sweep: list did not move after scrolling ({len(sig)} chars of text)")
-                return None         # reached the bottom (or scrolling is not getting through)
-            if last is not None:
-                log("Sweep: list moved")
+                # Either the bottom of the list, or this way of scrolling isn't getting through.
+                if not retested:
+                    retested = True
+                    method = self.scroll_method
+                    self._choose_scroll_method(panel)
+                    if self.scroll_method != method:
+                        log(f"Sweep: scrolling with '{method}' did nothing, switched to '{self.scroll_method}'")
+                        last = None
+                        continue
+                log("Sweep: reached the end of the list without finding it")
+                return None
             last = sig
             if status == "up":
-                self.win.scroll(mid_x, mid_y, -1)
-                time.sleep(SCROLL_SETTLE)
+                self._scroll(panel, -1)
+                self._settle(panel)
                 img, panel = self.snapshot()
                 if panel is not None:
                     status, pos = panel.locate(rec)
                     if status == "found":
                         return pos
-            self.win.scroll(mid_x, mid_y, 1 if status in ("down", "up") else 2)
-            time.sleep(SCROLL_SETTLE)
+            self._scroll(panel, 1 if status in ("down", "up") else 2)
+            self._settle(panel)
         return None
 
     def _scroll_to_top(self, panel):
-        """Scroll up in small steps until the list stops moving (one big burst gets dropped)."""
-        mid_x, mid_y = panel.list_middle
+        """Scroll up until the list stops moving. Watches the scrollbar thumb (pixels only) when there is
+        one, otherwise compares OCR reads."""
+        p = self._jump(panel, -10_000)
+        if p is not None:
+            return p
         last = panel.signature()
         for _ in range(15):
-            self.win.scroll(mid_x, mid_y, -8)
+            self._scroll(panel, -8)
             time.sleep(SCROLL_SETTLE)
             img, panel = self.snapshot()
             if panel is None:
@@ -203,43 +331,142 @@ class UpgradeBuyer:
         if panel is None or panel.img is None:
             return False
         cur = panel.best_buy()
-        if cur is None:
+        if cur is None or not cur.same_item(rec):
+            log(f"Stopped looking for {rec}: the Best AE Buy box "
+                f"{'could not be read' if cur is None else 'now shows ' + str(cur)}")
             return True
-        return not cur.same_item(rec)
+        return False
 
+    # -- scrolling ------------------------------------------------------------ #
+    def _scroll(self, panel, notches):
+        """Scroll the upgrade list; notches > 0 scrolls down."""
+        if self.scroll_method == "scrollbar":
+            x, y = panel.scroll_arrow(down=notches > 0)
+            for _ in range(abs(notches) * 3):
+                self.win.click(x, y)
+        else:
+            self.win.wheel_via = "top" if self.scroll_method == "wheel-top" else "render"
+            self.win.scroll(*panel.list_middle, notches)
+
+    def _thumb_now(self, panel):
+        """Scrollbar thumb (top, bottom) in a fresh capture, or None."""
+        img = self.win.capture()
+        return panel.thumb(img) if img is not None else None
+
+    def _settle(self, panel):
+        """Wait for the list's smooth scroll to finish: until the scrollbar thumb is still in two captures
+        in a row (usually ~0.15 s). Without a scrollbar, waits the fixed SCROLL_SETTLE.
+        Returns the thumb's final (top, bottom), or None."""
+        time.sleep(0.08)
+        deadline = time.time() + SCROLL_SETTLE + 0.3
+        last = None
+        while time.time() < deadline:
+            t = self._thumb_now(panel)
+            if t is None:
+                time.sleep(max(0.0, SCROLL_SETTLE - 0.08))
+                return None
+            if t == last:
+                return t
+            last = t
+            time.sleep(0.03)
+        return last
+
+    def _jump(self, panel, target):
+        """Scroll until the thumb's top is at `target` (or as far as the list goes), watching only pixels,
+        then read the list once. Returns the new Panel, or None if the list has no readable scrollbar."""
+        cur = self._thumb_now(panel)
+        if cur is None:
+            return None
+        switched = False
+        for _ in range(10):
+            # Wheel: the thumb moves (list pixels scrolled) x (thumb length / visible list height).
+            # Scrollbar arrows move it further per "notch" (3 clicks); both are learned as the bot runs.
+            s = panel.img.width / REF_WIDTH if panel.img is not None else 1.0
+            guess = NOTCH_PX * s * (cur[1] - cur[0]) / max(1.0, panel.list_bottom - panel.list_top)
+            per = self.notch_px.get(self.scroll_method) or guess
+            n = round((target - cur[0]) / per)
+            if n == 0:
+                break
+            n = max(-MAX_BURST, min(MAX_BURST, n))
+            self._scroll(panel, n)
+            new = self._settle(panel)
+            if new is None:
+                return None
+            moved = new[0] - cur[0]
+            if moved == 0:
+                if panel.at_end(cur, down=n > 0) or switched:
+                    break                      # end of the list
+                # The game ignored the scroll (wheel messages are dropped while you use the game):
+                # find a way that works and carry on.
+                switched = True
+                method = self.scroll_method
+                self._choose_scroll_method(panel)
+                if self.scroll_method == method:
+                    break
+                log(f"Scrolling with '{method}' stopped working, switched to '{self.scroll_method}'")
+                cur = self._thumb_now(panel) or cur
+                continue
+            if 0.5 < abs(moved) / (abs(n) * per) < 1.5 and not panel.at_end(new, down=n > 0):
+                self.notch_px[self.scroll_method] = abs(moved) / abs(n)   # a full move, not cut short
+            cur = new
+        _, p = self.snapshot()
+        return p
+
+    def _position(self, panel):
+        """How far the list is scrolled: the thumb position when there is a scrollbar, else the OCR text."""
+        thumb = panel.thumb()
+        return thumb if thumb is not None else panel.signature()
+
+    def _choose_scroll_method(self, panel):
+        """Try each way of scrolling (wheel to the top-level window, wheel to the input window, clicking
+        the scrollbar arrows) and keep the first one that moves the list."""
+        if not self.win.background:
+            return
+        if panel.thumb() is None:
+            log("Scroll test skipped: the list has no scrollbar right now")
+            return
+        for method in SCROLL_METHODS:
+            self.scroll_method = method
+            before = self._thumb_now(panel)
+            self._scroll(panel, 3)
+            mid = self._settle(panel)
+            self._scroll(panel, -3)
+            end = self._settle(panel)
+            down = None not in (before, mid) and mid != before
+            up = None not in (mid, end) and end != mid
+            log(f"Scroll test ({method}): down={'ok' if down else 'no'} up={'ok' if up else 'no'}")
+            if down or up:
+                return
+        self.scroll_method = SCROLL_METHODS[0]
+        log("Scroll test: the list did not move with any method (it may be too short to scroll, or covered)")
+
+    # -- small helpers -------------------------------------------------------- #
     def _click_tab(self, panel, name):
         b = panel.find_tab(name)
+        if not b:
+            # A hover tooltip can cover the tab buttons: wait for it to go and read the panel again.
+            time.sleep(0.4)
+            _, fresh = self.snapshot()
+            b = fresh.find_tab(name) if fresh is not None else None
         if b:
             self.win.click(b.cx, b.cy)
             time.sleep(SCROLL_SETTLE)
+            self.current_tab = name
             return True
         return False
 
     def _ensure_1x(self, panel):
-        b = panel.find_box(r"1\s*[x×X]")
+        """Select the 1x buy mode. OCR often misses the small '1×' label, so when it isn't read the
+        button is found one step left of '3x' (the buttons are evenly spaced: 1x 3x 5x MAX)."""
+        b = panel.find_box(r"[1lI]\s*[x×X]")
         if b:
-            self.win.click(b.cx, b.cy)
-            time.sleep(0.15)
-
-    def _scroll_self_test(self, panel):
-        """Find a window that accepts wheel scrolling: try the top-level window, then the render window."""
-        if not self.win.background:
-            return
-        mid_x, mid_y = panel.list_middle
-        for name, target in (("top-level", None), ("render", self.win.target)):
-            self.win.wheel_target = target
-            before = panel.signature()
-            self.win.scroll(mid_x, mid_y, 3)
-            time.sleep(SCROLL_SETTLE)
-            _, p1 = self.snapshot()
-            self.win.scroll(mid_x, mid_y, -3)
-            time.sleep(SCROLL_SETTLE)
-            _, p2 = self.snapshot()
-            down = p1 is not None and p1.signature() != before
-            up = p1 is not None and p2 is not None and p2.signature() != p1.signature()
-            log(f"Scroll test via {name} window: down={'ok' if down else 'no'} up={'ok' if up else 'no'}")
-            if down or up:
+            x, y = b.cx, b.cy
+        else:
+            b3, b5 = panel.find_box(r"3\s*[x×X]"), panel.find_box(r"5\s*[x×X]")
+            if not (b3 and b5):
+                log("Could not find the buy-mode buttons; make sure 1x is selected")
                 return
-            panel = p2 or panel
-        self.win.wheel_target = None
-        log("Scroll test: list did not move either way (it may be too short to scroll on this tab)")
+            x, y = b3.cx - (b5.cx - b3.cx), b3.cy
+        self.win.click(x, y)
+        time.sleep(0.15)
+        log(f"Selected 1x buy mode (clicked at {x:.0f},{y:.0f})")

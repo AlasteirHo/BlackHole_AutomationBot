@@ -15,6 +15,8 @@ import win32ui
 from .config import EXE_KEYWORD
 from .logger import log
 
+PARK_X, PARK_Y = 0.86, 0.075   # empty spot right of the "UPGRADES" heading, used to park the background mouse
+
 
 def enable_dpi_awareness():
     """Coordinates must be real pixels, not DPI-scaled ones. Call before touching any window."""
@@ -53,11 +55,24 @@ class GameWindow:
     def __init__(self, background=True):
         self.hwnd = self._find()
         self.background = background
-        self.target = self._input_target() if background else self.hwnd
-        self.wheel_target = None   # None = top-level window
+        self.wheel_via = "top"   # which window gets wheel messages: "top" (top-level) or "render" (input window)
+        self._last_target = None
+        target = self.target
         w, h = self.client_size()
         log(f"Found game window ({w}x{h}), input mode: {'background' if background else 'foreground'}, "
-            f"input target class: {win32gui.GetClassName(self.target)}, main class: {win32gui.GetClassName(self.hwnd)}")
+            f"input target class: {win32gui.GetClassName(target)}, main class: {win32gui.GetClassName(self.hwnd)}")
+
+    @property
+    def target(self):
+        """Window that gets background clicks. Looked up every time: the game can create its inner
+        input window after the bot has started."""
+        if not self.background:
+            return self.hwnd
+        t = self._input_target()
+        if self._last_target is not None and t != self._last_target:
+            log(f"Game input window changed: now sending clicks to {win32gui.GetClassName(t)}")
+        self._last_target = t
+        return t
 
     @staticmethod
     def _find():
@@ -120,19 +135,21 @@ class GameWindow:
         return img
 
     def _points(self, x, y):
+        target = self.target
         sx, sy = win32gui.ClientToScreen(self.hwnd, (int(x), int(y)))
-        tx, ty = win32gui.ScreenToClient(self.target, (sx, sy))
-        return sx, sy, tx, ty
+        tx, ty = win32gui.ScreenToClient(target, (sx, sy))
+        return target, sx, sy, tx, ty
 
     def click(self, x, y):
-        sx, sy, tx, ty = self._points(x, y)
+        target, sx, sy, tx, ty = self._points(x, y)
         if self.background:
             lp = win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF)
-            win32gui.PostMessage(self.target, win32con.WM_MOUSEMOVE, 0, lp)
+            win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lp)
             time.sleep(0.03)
-            win32gui.PostMessage(self.target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
             time.sleep(0.04)
-            win32gui.PostMessage(self.target, win32con.WM_LBUTTONUP, 0, lp)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, lp)
+            self._park(target)
         else:
             old = win32api.GetCursorPos()
             win32api.SetCursorPos((sx, sy))
@@ -144,12 +161,12 @@ class GameWindow:
             win32api.SetCursorPos(old)
 
     def mouse_down(self, x, y):
-        sx, sy, tx, ty = self._points(x, y)
+        target, sx, sy, tx, ty = self._points(x, y)
         if self.background:
             lp = win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF)
-            win32gui.PostMessage(self.target, win32con.WM_MOUSEMOVE, 0, lp)
+            win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lp)
             time.sleep(0.03)
-            win32gui.PostMessage(self.target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
         else:
             self._saved_cursor = win32api.GetCursorPos()
             win32api.SetCursorPos((sx, sy))
@@ -157,28 +174,38 @@ class GameWindow:
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
 
     def mouse_up(self, x, y):
-        sx, sy, tx, ty = self._points(x, y)
+        target, sx, sy, tx, ty = self._points(x, y)
         if self.background:
             lp = win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF)
-            win32gui.PostMessage(self.target, win32con.WM_LBUTTONUP, 0, lp)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, lp)
+            self._park(target)
         else:
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
             time.sleep(0.03)
             win32api.SetCursorPos(getattr(self, "_saved_cursor", (sx, sy)))
 
+    def _park(self, target):
+        """Move the background mouse to an empty spot (beside the Upgrades heading). Otherwise the game
+        thinks the pointer is still resting on whatever was last clicked or scrolled, and shows its
+        tooltip, which can cover the tab buttons."""
+        w, h = self.client_size()
+        _, _, _, tx, ty = self._points(w * PARK_X, h * PARK_Y)
+        win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF))
+
     def scroll(self, x, y, notches):
         """notches > 0 scrolls down, < 0 scrolls up."""
-        sx, sy, tx, ty = self._points(x, y)
+        target, sx, sy, tx, ty = self._points(x, y)
         step = -120 if notches > 0 else 120
         if self.background:
-            win32gui.PostMessage(self.target, win32con.WM_MOUSEMOVE, 0,
+            win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0,
                                  win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF))
-            wheel_to = self.wheel_target or self.hwnd
+            wheel_to = self.hwnd if self.wheel_via == "top" else target
             for _ in range(abs(notches)):
                 wp = (step & 0xFFFF) << 16
                 lp = win32api.MAKELONG(sx & 0xFFFF, sy & 0xFFFF)
                 win32gui.PostMessage(wheel_to, win32con.WM_MOUSEWHEEL, wp, lp)
                 time.sleep(0.05)
+            self._park(target)
         else:
             old = win32api.GetCursorPos()
             win32api.SetCursorPos((sx, sy))
