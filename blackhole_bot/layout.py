@@ -7,8 +7,11 @@ window only fit the size they were measured at. On the first run at a window siz
 positions (see calibration.py) and saves them to layout.json; later runs at that size load them. Until a
 size has been calibrated, `Layout.default` gives the old fractions, measured on a 2560 x 1528 window.
 
-Everything here is in window pixels. `scale` is how many window pixels one pixel of the reference layout
-(REF_WIDTH wide) takes up, and replaces "window width / REF_WIDTH" for small offsets.
+Everything here is in window pixels. `scale` is the size of the game's text and controls: how many window
+pixels one pixel of the reference layout (2560 x 1528 shown as REF_WIDTH wide) takes up. It is used for small
+offsets around text and buttons. It is not the window width over REF_WIDTH: when the window gets smaller the
+game keeps its text nearly the same size and makes the panels narrower instead (and, below some size, shows
+only one side panel at a time).
 """
 import json
 import os
@@ -26,11 +29,16 @@ class Layout:
     scale: float
     right_x0: float            # left edge of the Upgrades panel (it runs to the right edge of the window)
     right_scroll_x: float      # the upgrade list's scrollbar column
+    # The list's top and bottom move (a long Best AE Buy name wraps onto two lines in a narrow panel and
+    # pushes the bottom up), so its scrollbar is stored relative to them, in pixels:
+    right_arrow_dy: tuple      # (up arrow below the list top, down arrow above the list bottom)
+    right_track_dy: tuple      # (track top below the list top, track bottom above the list bottom)
     best_buy_y0: float         # top of the area holding the BEST AE BUY box
     left_x1: float             # right edge of the Feed Sources panel
     left_scroll_x: float       # its scrollbar column
     left_arrow_up_y: float     # its scrollbar arrows
     left_arrow_down_y: float
+    left_track: tuple
     left_y0: float             # top / bottom of the area read for "Unlock for N"
     left_y1: float
     top_bar: tuple             # (x0, y0, x1, y1) around ACCRETION ENERGY and CURVATURE
@@ -42,15 +50,22 @@ class Layout:
     black_hole_tab: tuple = None
     mode_1x: tuple = None      # (x, y) of the 1x buy-mode button
     research_button: tuple = None   # (x, y) of "Curvature Research"
+    # Small windows: the game shows only one side panel at a time and switches with two buttons at the
+    # bottom (FEED SOURCES "A", UPGRADES "D").
+    compact: bool = False
+    upgrades_toggle: tuple = None
+    feed_toggle: tuple = None
     calibrated: bool = False
 
     @classmethod
     def default(cls, W, H):
         """The fractions measured on a 2560 x 1528 window, used until this size is calibrated."""
         return cls(width=W, height=H, scale=W / REF_WIDTH,
-                   right_x0=W * 0.76, right_scroll_x=W * 0.76 + W * 0.24 * 0.943, best_buy_y0=H * 0.72,
+                   right_x0=W * 0.76, right_scroll_x=W * 0.76 + W * 0.24 * 0.943,
+                   right_arrow_dy=(H * 0.0203, H * 0.015), right_track_dy=(H * 0.0241, H * 0.0187),
+                   best_buy_y0=H * 0.72,
                    left_x1=W * 0.23, left_scroll_x=W * 0.218,
-                   left_arrow_up_y=H * 0.195, left_arrow_down_y=H * 0.977,
+                   left_arrow_up_y=H * 0.195, left_arrow_down_y=H * 0.977, left_track=(H * 0.198, H * 0.974),
                    left_y0=H * 0.12, left_y1=H * 0.97,
                    top_bar=(W * 0.40, 0.0, W * 0.86, H * 0.14), ae_x1=W * 0.63,
                    center=(W * 0.22, H * 0.08, W * 0.77, H * 0.98), park=(W * 0.86, H * 0.075))

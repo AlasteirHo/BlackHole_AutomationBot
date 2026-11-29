@@ -26,8 +26,7 @@ class Recommendation:
 
     def same_item(self, other):
         """Same upgrade, allowing for small OCR spelling slips ("OverchargeToleran" / "Overcharge Tolarans")."""
-        return all(SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.8
-                   for a, b in ((self.source, other.source), (self.stat, other.stat)))
+        return same_name(self.source, other.source) and same_name(self.stat, other.stat)
 
     @property
     def is_feed_source(self):
@@ -53,21 +52,27 @@ class Panel:
     def scroll_arrow(self, down):
         """Centre of the list scrollbar's down (or up) arrow, in the thin strip right of the rows."""
         lay = self._layout()
-        s, x = lay.scale, lay.right_scroll_x
-        return (x, self.list_bottom - 12.5 * s) if down else (x, self.list_top + 17 * s)
+        up_dy, down_dy = lay.right_arrow_dy
+        return lay.right_scroll_x, (self.list_bottom - down_dy if down else self.list_top + up_dy)
+
+    def track(self, lay=None):
+        """(top, bottom) of the scrollbar track, from this read's list edges."""
+        lay = lay or self._layout()
+        return self.list_top + lay.right_track_dy[0], self.list_bottom - lay.right_track_dy[1]
 
     def thumb(self, img=None):
         """(top, bottom) of the list scrollbar's thumb in `img` (default: this read's image), or None."""
         img = img if img is not None else self.img
         if img is None:
             return None
-        return find_scroll_thumb(img, layout.for_img(img).right_scroll_x, self.list_top, self.list_bottom)
+        lay = layout.for_img(img)
+        return find_scroll_thumb(img, lay.right_scroll_x, self.track(lay))
 
     def at_end(self, thumb, down):
         """True if the thumb sits against the bottom (or top) of its track: the list can't scroll further."""
-        s = self._layout().scale
-        t0, t1 = scroll_track(s, self.list_top, self.list_bottom)
-        tol = 6 * s   # the thumb stops a few pixels short of the arrows
+        lay = self._layout()
+        t0, t1 = self.track(lay)
+        tol = 6 * lay.scale   # the thumb stops a few pixels short of the arrows
         return thumb[1] >= t1 - tol if down else thumb[0] <= t0 + tol
 
     def _layout(self):
@@ -91,7 +96,10 @@ class Panel:
         return None
 
     def find_tab(self, name):
-        return next((b for b in self.boxes if norm(b.text) == norm(name) and b.cy < self.list_top), None)
+        """The tab button. Narrow panels cut the label short ("Feed Sou..."), so a prefix is enough."""
+        want = norm(name)
+        return next((b for b in self.boxes if b.cy < self.list_top and len(norm(b.text)) >= 6
+                     and want.startswith(norm(b.text))), None)
 
     def label_column_x(self):
         xs = [b.x0 for b in self.boxes
@@ -105,7 +113,7 @@ class Panel:
     def best_buy(self):
         if self.img is None:
             return None
-        return read_best_buy(self.boxes, self.img.height, self.panel_x0, self.width)
+        return read_best_buy(self.boxes, self.img.height, self.panel_x0, self.width, self.img)
 
     def locate(self, rec):
         """Returns ('found', (x, y)), ('down', None) when the row is below the visible part,
@@ -125,11 +133,11 @@ class Panel:
         labels = merged_labels(inside)
         fallback = "missing"
         for group_name, row_name in ((rec.source, rec.stat), (rec.stat, rec.source)):
-            for head in (b for b in labels if norm(b.text) == norm(group_name)):
+            for head in (b for b in labels if same_name(b.text, group_name)):
                 nexts = sorted(b.cy for b in inside
                                if any(m in norm(b.text) for m in GROUP_MARKERS) and b.cy > head.cy + 8)
                 limit = nexts[0] if nexts else self.list_bottom
-                rows = [b for b in labels if head.cy + 4 < b.cy < limit and norm(b.text) == norm(row_name)]
+                rows = [b for b in labels if head.cy + 4 < b.cy < limit and same_name(b.text, row_name)]
                 if rows:
                     status, pos = self._cost_on_row(inside, rows[0].cy, rows[0].y1 - rows[0].y0)
                     if status == "found":
@@ -159,16 +167,20 @@ class Panel:
         """Cost button on a row. Its price sits slightly above the row centre with the 'Lv 2' line under it,
         so take the topmost number in the row band."""
         tol = max(14.0, row_h * 1.4)
-        right_side = self.panel_x0 + self.width * 0.70
+        right_side = self.panel_x0 + self.width * 0.50
         costs = [b for b in inside if b.x0 > right_side and abs(b.cy - row_cy) < tol
                  and "/" not in b.text and strict_amount(b.text) is not None and "levelall" not in norm(b.text)]
         if not costs:
             return "down", None   # cost cut off at the bottom edge
+        # Prices are right-aligned at the far right; in a narrow panel the level bars' tick numbers ("9")
+        # sit just left of them, so keep only the right-most column of numbers.
+        right_edge = max(b.x1 for b in costs)
+        costs = [b for b in costs if b.x1 > right_edge - 15 * layout.scale(self.img)] if self.img else costs
         cost = min(costs, key=lambda b: b.cy)
         return "found", (cost.cx, cost.cy)
 
 
-def read_best_buy(boxes, H, panel_x0, width):
+def read_best_buy(boxes, H, panel_x0, width, img=None):
     """Parse the BEST AE BUY box out of OCR boxes: the first two words under the heading and the cost."""
     # The RESEARCH heading beside the box marks its right edge. The panel's description text can also
     # end in a lone "research." line near the top, so only a RESEARCH on the heading's row counts.
@@ -191,7 +203,30 @@ def read_best_buy(boxes, H, panel_x0, width):
     costs = [strict_amount(b.text) for b in below if strict_amount(b.text) is not None]
     if len(words) < 2 or not costs:
         return None
+    if img is not None and len(words) > 2:
+        # A narrow box wraps a two-word name onto two lines. The name is drawn in white, the group under
+        # it in grey: split the words by brightness instead of taking the first two.
+        word_boxes = [b for b in below if b.text in words]
+        light = [_brightness(img, b) for b in word_boxes]
+        cut = max(light) * 0.8
+        name = " ".join(b.text for b, v in zip(word_boxes, light) if v >= cut)
+        group = " ".join(b.text for b, v in zip(word_boxes, light) if v < cut)
+        if name and group:
+            return Recommendation(name, group, costs[0])
     return Recommendation(words[0], words[1], costs[0])
+
+
+def _brightness(img, b):
+    """How bright a word's text is: the mean of its brightest pixels."""
+    a = np.asarray(img.crop((int(b.x0), int(b.y0), int(b.x1) + 1, int(b.y1) + 1)).convert("L")).ravel()
+    a = np.sort(a)
+    return float(a[int(len(a) * 0.85):].mean()) if len(a) else 0.0
+
+
+def same_name(a, b):
+    """Same label, allowing for OCR slips and labels partly hidden by the level bars in a narrow panel
+    ("COMPRES FACTOR" for "Compression Factor")."""
+    return SequenceMatcher(None, norm(a), norm(b)).ratio() >= 0.8
 
 
 def merged_labels(boxes):
@@ -237,19 +272,15 @@ def find_gold_rows(img, label_x, top, bottom):
     return rows
 
 
-def scroll_track(s, top, bottom):
-    """(top, bottom) of the scrollbar track between its up and down arrows (s = UI scale)."""
-    return int(top + 20 * s), int(bottom - 15.5 * s)
-
-
-def find_scroll_thumb(img, x, top, bottom):
+def find_scroll_thumb(img, x, track):
     """The list scrollbar's thumb: the longest blue-grey run in the scrollbar column between its two
     arrows. Its position tells how far the list is scrolled, from pixels only (no OCR).
+    `track` is the (top, bottom) of the track between the arrows, from the layout.
     Returns (top, bottom) in window coordinates, or None when the list has no scrollbar."""
     if img is None:
         return None
     s = layout.scale(img)
-    y0, y1 = scroll_track(s, top, bottom)
+    y0, y1 = int(track[0]), int(track[1])
     x0, x1 = int(x - 1.5 * s), int(x + 1.5 * s) + 1
     if y1 - y0 < 20 or x1 <= x0 or x1 > img.width:
         return None
@@ -263,7 +294,7 @@ def find_scroll_thumb(img, x, top, bottom):
             if best is None or i - start > best[1] - best[0]:
                 best = (start, i)
             start = None
-    if best is None or best[1] - best[0] < 15 * s:
+    if best is None or best[1] - best[0] < 8 * s:   # long lists in small windows have short thumbs
         return None
     return y0 + best[0], y0 + best[1]
 
@@ -305,4 +336,4 @@ class UpgradePanel:
         lay = layout.for_img(img)
         region = (int(lay.right_x0), int(lay.best_buy_y0), W, H)
         boxes = self.ocr.read(img.crop(region), offset=region[:2])
-        return read_best_buy(boxes, H, region[0], W - region[0])
+        return read_best_buy(boxes, H, region[0], W - region[0], img)

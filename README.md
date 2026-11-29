@@ -210,19 +210,31 @@ The game is built on Chromium (Electron), which takes mouse input on an inner wi
 
 ## Screen layout (any window size)
 
-The game's panels don't all grow in proportion when the window changes shape, so the bot doesn't rely on
-fixed positions. The first time it runs at a window size, it reads the whole window once and finds:
+When the window gets smaller, the game keeps its text nearly the same size and makes the side panels narrower,
+so fixed positions only fit one window size. The first time the bot runs at a window size, it reads the whole
+window once and finds:
 
-- the **UPGRADES** and **FEED SOURCES** panel headings, **ACCRETION ENERGY**, **CURVATURE**, **BEST AE BUY**
-  and the **MAX** button. The UI scale comes from the distance between the UPGRADES heading and the MAX
-  button, which doesn't depend on the window's shape, and every region the bot reads is placed from these labels;
-- both scrollbars and their arrows, from their pixels;
+- the **UPGRADES** and **FEED SOURCES** panel headings, **ACCRETION ENERGY**, **CURVATURE**, **BEST AE BUY**,
+  **RUN MODIFIERS** and the **MAX** button. The text scale comes from the widths of these labels, and every
+  region the bot reads is placed from them;
+- the panels' border lines, both scrollbars and their arrows, from their pixels. The upgrade list's scrollbar
+  is stored relative to the list's top and bottom, because a long Best AE Buy name can wrap onto two lines
+  and push the bottom up;
 - the buttons it clicks: the **Feed Sources** / **Black Hole** tabs, **1x** and **Curvature Research**.
 
 The result is saved to `layout.json`, one entry per window size, and loaded on later runs. It's specific to
 your screen, so it's kept out of the repository. The bot finds the layout again by itself if the window size
 changes. If the main screen isn't showing at that moment (for example Curvature Research is open), it keeps the
 old defaults and tries again every 10 seconds. To force a fresh layout, run with `--recalibrate` or delete `layout.json`.
+
+**Small windows.** Below a certain size the game shows only one side panel at a time and switches between them
+with the **FEED SOURCES (A)** and **UPGRADES (D)** buttons at the bottom of the screen. Calibration notices this,
+opens each panel to measure it, and leaves Upgrades open. While running, the bot keeps the Upgrades panel open.
+It switches to Feed Sources to unlock a source when your AE reaches the last unlock price it saw, or every
+30 seconds to look, and never more than once every 10 seconds. Then it switches back. The two buttons move up
+and down as the middle card changes size, so the bot reads where they are each time. In a narrow panel the
+level bars cover most of the row names ("MA" for MASS), so the bot relies on the game's gold highlight to find
+the recommended row, and on the group headings to know which way to scroll.
 
 ## Files the bot creates
 

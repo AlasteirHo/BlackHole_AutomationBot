@@ -5,6 +5,7 @@ from .actions import CollapseHandler, FeedUnlocker, Researcher, UpgradeBuyer
 from .calibration import calibrate_and_save
 from .controls import Controls
 from .logger import log
+from .parsing import norm
 from .ocr import OcrReader
 from .screens import CenterScreen, FeedSourcesPanel, ResearchScreen, TopBar, UpgradePanel
 from .state import StateStore
@@ -12,6 +13,10 @@ from .window import GameWindow
 
 AE_READ_EVERY = 2.0   # seconds between AE reads for the buyer's burst size
 CALIBRATE_RETRY = 10.0   # seconds between calibration attempts while the main screen isn't showing
+# Compact layout (small windows show one side panel at a time):
+FEED_LOOK_EVERY = 30.0   # switch to Feed Sources this often to look for an unlock button
+FEED_MIN_GAP = 10.0      # ...and never more often than this, even when AE reaches the unlock price
+PANEL_SWITCH = 1.0       # seconds for a side panel to slide in
 
 
 class Bot:
@@ -37,6 +42,8 @@ class Bot:
         self.last_prompt_check = 0.0
         self.last_ae_read = 0.0
         self.last_calibration_try = 0.0
+        self.last_feed_visit = 0.0
+        self.last_upgrades_reopen = 0.0
 
     def run(self):
         log("Running. F8 = pause/resume, F10 = quit.")
@@ -115,10 +122,60 @@ class Bot:
         if self.args.collapse and self.collapse.try_collapse(img):
             self.buyer.forget_layout()
             return True
-        if not self.args.no_unlock and self.unlocker.try_unlock(img, ae):
+        if not self.args.no_unlock and self._try_unlock(img, ae):
             time.sleep(0.1)
             return True
         return False
+
+    def _try_unlock(self, img, ae):
+        """Look for an affordable feed-source unlock. In the compact layout the Feed Sources panel is hidden
+        behind the Upgrades panel, so switch to it only when it's worth it, then switch back."""
+        lay = layout.for_img(img)
+        if not lay.compact:
+            return self.unlocker.try_unlock(img, ae)
+        if not (lay.feed_toggle and lay.upgrades_toggle):
+            return False
+        since = time.time() - self.last_feed_visit
+        seen = self.unlocker.seen_cost
+        affordable = seen is not None and ae is not None and ae >= seen
+        if since < FEED_MIN_GAP or not (affordable or since > FEED_LOOK_EVERY):
+            return False
+        self.last_feed_visit = time.time()
+        self.win.click(*self._toggle(img, "feedsources"))
+        time.sleep(PANEL_SWITCH)
+        shot = self.win.capture()
+        try:
+            return shot is not None and self.unlocker.try_unlock(shot, ae)
+        finally:
+            back = self.win.capture()   # back to buying upgrades
+            self.win.click(*self._toggle(back if back is not None else img, "upgrades"))
+            time.sleep(PANEL_SWITCH)
+
+    def _toggle(self, img, key):
+        """Where the bottom-of-screen panel button is right now. It moves when the middle card changes height
+        (e.g. when a collapse is near), so read it each time; the calibrated spot is only a fallback."""
+        W, H = img.size
+        region = (int(W * 0.2), int(H * 0.6), int(W * 0.8), H)
+        for b in self.ocr.read(img.crop(region), offset=region[:2]):
+            name = norm(b.text)
+            if name == key or (key == "feedsources" and name in ("feed", "feedsources")):
+                return b.cx, b.cy
+        lay = layout.for_img(img)
+        return lay.upgrades_toggle if key == "upgrades" else lay.feed_toggle
+
+    def _reopen_upgrades(self, img):
+        """Compact layout: if the Upgrades panel got closed (e.g. you switched panels), open it again."""
+        lay = layout.for_img(img)
+        if not (lay.compact and lay.upgrades_toggle) or time.time() - self.last_upgrades_reopen < 5:
+            return False
+        panel = self.upgrades.read(img)
+        if any(norm(b.text) == "upgrades" and b.cy < img.height * 0.4 for b in panel.boxes):
+            return False   # it's open; something else is hiding the Best AE Buy box
+        self.last_upgrades_reopen = time.time()
+        log("The Upgrades panel is closed: opening it")
+        self.win.click(*self._toggle(img, "upgrades"))
+        time.sleep(PANEL_SWITCH)
+        return True
 
     def _handle_prompt(self, img):
         if self.collapse.try_skip_prompt(img):
@@ -132,4 +189,5 @@ class Bot:
             self.no_rec_since = time.time()
         elif time.time() - self.no_rec_since > 3 and time.time() - self.last_prompt_check > 3:
             self.last_prompt_check = time.time()
-            self._handle_prompt(img)
+            if not self._handle_prompt(img):
+                self._reopen_upgrades(img)

@@ -16,6 +16,7 @@ class FeedUnlocker:
         self.feed_sources = feed_sources
         self.failed_cost, self.retry_at = None, 0.0
         self.last_img = None   # last capture taken while checking an unlock
+        self.seen_cost = None  # price on the last 'Unlock for N' button seen (compact mode visits on it)
 
     def try_unlock(self, img, ae):
         """Returns True if it unlocked a feed source (checked on screen afterwards)."""
@@ -28,6 +29,7 @@ class FeedUnlocker:
             cost, pos, boxes = self.feed_sources.find_unlock(img)
             if cost is None:
                 return False
+        self.seen_cost = cost
         if ae is None or ae < cost or self.feed_sources.needs_more(boxes, pos):
             return False   # the panel's "Need N more energy" wins over a misread AE in the top bar
         if cost == self.failed_cost and time.time() < self.retry_at:
@@ -44,6 +46,7 @@ class FeedUnlocker:
             self.failed_cost, self.retry_at = cost, time.time() + RETRY_SECONDS
             return False
         self.failed_cost = None
+        self.seen_cost = None
         log(f"Unlocked next feed source for {cost:,.0f} AE")
         return True
 

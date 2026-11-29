@@ -52,7 +52,4 @@ class FeedSourcesPanel:
     def thumb(img):
         """(top, bottom) of the panel's scrollbar thumb, or None if the list doesn't scroll."""
         lay = layout.for_img(img)
-        s = lay.scale
-        # find_scroll_thumb expects the list edges: the arrows sit 17 / 12.5 px inside them.
-        return find_scroll_thumb(img, lay.left_scroll_x, lay.left_arrow_up_y - 17 * s,
-                                 lay.left_arrow_down_y + 12.5 * s)
+        return find_scroll_thumb(img, lay.left_scroll_x, lay.left_track)
