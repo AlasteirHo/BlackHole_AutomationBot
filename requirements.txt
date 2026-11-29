@@ -1,0 +1,4 @@
+pywin32>=306
+pillow>=10.0
+numpy>=1.26
+rapidocr_onnxruntime>=1.3

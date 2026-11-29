@@ -1,0 +1,55 @@
+{
+    // Press F5 (or Ctrl+F5 to run without the debugger) and pick a configuration.
+    // The environment in .venv is created / updated automatically before each launch.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Bot: run",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/blackhole_bot.py",
+            "args": [],
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "Set up Python environment",
+            "justMyCode": true
+        },
+        {
+            "name": "Bot: run (foreground clicks)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/blackhole_bot.py",
+            "args": ["--foreground"],
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "Set up Python environment",
+            "justMyCode": true
+        },
+        {
+            "name": "Bot: run + debug screenshots",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/blackhole_bot.py",
+            "args": ["--debug"],
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "Set up Python environment",
+            "justMyCode": true
+        },
+        {
+            "name": "Bot: custom arguments",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/blackhole_bot.py",
+            "args": "${command:pickArgs}",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "Set up Python environment",
+            "justMyCode": true
+        }
+    ]
+}
