@@ -13,6 +13,5 @@ STOP
 # VS Code: share the project config, keep personal files out
 .vscode/*
 !.vscode/launch.json
-!.vscode/tasks.json
 !.vscode/settings.json
 !.vscode/extensions.json

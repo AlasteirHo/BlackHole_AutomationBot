@@ -1,0 +1,228 @@
+"""The right-hand Upgrades panel: the BEST AE BUY box and the list of upgrade rows."""
+import re
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..config import REF_WIDTH
+from ..ocr import Box
+from ..parsing import norm, strict_amount
+
+PANEL_X0 = 0.76      # the Upgrades panel starts at this fraction of the width
+BEST_BUY_Y0 = 0.72   # the Best AE Buy box lives in the bottom part of the panel
+GROUP_MARKERS = ("levelall", "particulate", "feedstock", "blackholeupgrades", "orbitaldebris")
+FEED_ORDER = ["dust", "sand", "gravel", "pebbles", "metalslugs", "scrapbundles", "cargocapsules",
+              "meteoroids", "smallasteroids", "metallicasteroids", "carbonaceousasteroids"]
+
+
+@dataclass
+class Recommendation:
+    """What the BEST AE BUY box is showing."""
+    source: str
+    stat: str
+    cost: float
+
+    def __str__(self):
+        return f"{self.source} / {self.stat} ({self.cost:,.0f} AE)"
+
+    def same_item(self, other):
+        return (norm(self.source), norm(self.stat)) == (norm(other.source), norm(other.stat))
+
+    @property
+    def is_feed_source(self):
+        """Feed-source picks are always Mass / Rate / Yield; everything else lives on the Black Hole tab."""
+        return norm(self.stat) in ("mass", "rate", "yield") or norm(self.source) in ("mass", "rate", "yield")
+
+
+@dataclass
+class Panel:
+    """One OCR read of the Upgrades panel."""
+    boxes: list
+    list_top: float
+    list_bottom: float
+    list_left: float
+    panel_x0: float
+    width: float
+    img: object = None
+
+    @property
+    def list_middle(self):
+        return self.list_left + self.width / 2, (self.list_top + self.list_bottom) / 2
+
+    def signature(self):
+        """Text + rough position of solid labels in the list (ignores junk OCR'd from light streaks)."""
+        parts = []
+        for b in self.boxes:
+            if self.list_top <= b.cy <= self.list_bottom and len(norm(b.text)) >= 4:
+                parts.append(f"{norm(b.text)}@{int(b.cy // 8)}")
+        return "|".join(sorted(parts))
+
+    def find_box(self, pattern, above_list=True):
+        rx = re.compile(pattern, re.IGNORECASE)
+        for b in self.boxes:
+            if rx.fullmatch(b.text.strip()) and (not above_list or b.cy < self.list_top):
+                return b
+        return None
+
+    def find_tab(self, name):
+        return next((b for b in self.boxes if norm(b.text) == norm(name) and b.cy < self.list_top), None)
+
+    def label_column_x(self):
+        xs = [b.x0 for b in self.boxes
+              if self.list_top <= b.cy <= self.list_bottom and re.search(r"[A-Za-z]{3,}", b.text)
+              and b.x0 < self.panel_x0 + self.width * 0.4]
+        return min(xs) if xs else None
+
+    def gold_rows(self):
+        return find_gold_rows(self.img, self.label_column_x(), self.list_top, self.list_bottom)
+
+    def best_buy(self):
+        if self.img is None:
+            return None
+        return read_best_buy(self.boxes, self.img.height, self.panel_x0, self.width)
+
+    def locate(self, rec):
+        """Returns ('found', (x, y)), ('down', None) when the row is below the visible part,
+        ('up', None) when it is just above, or ('missing', None).
+
+        Feed-source picks read "<source> / <stat>" (e.g. Gravel / Rate); Black Hole picks read
+        "<upgrade> / <group>" (e.g. Capture Radius / Accretion), so both orders are tried.
+        """
+        inside = [b for b in self.boxes if self.list_top <= b.cy <= self.list_bottom]
+        # 1) The game marks the recommended row with a gold bar: trust that over OCR'd names.
+        gold = self.gold_rows()
+        if len(gold) == 1:
+            status, pos = self._cost_on_row(inside, gold[0], 30.0 * self.width / 334.0)
+            if status == "found":
+                return status, pos
+        # 2) Otherwise match the names exactly.
+        labels = merged_labels(inside)
+        fallback = "missing"
+        for group_name, row_name in ((rec.source, rec.stat), (rec.stat, rec.source)):
+            for head in (b for b in labels if norm(b.text) == norm(group_name)):
+                nexts = sorted(b.cy for b in inside
+                               if any(m in norm(b.text) for m in GROUP_MARKERS) and b.cy > head.cy + 8)
+                limit = nexts[0] if nexts else self.list_bottom
+                rows = [b for b in labels if head.cy + 4 < b.cy < limit and norm(b.text) == norm(row_name)]
+                if rows:
+                    status, pos = self._cost_on_row(inside, rows[0].cy, rows[0].y1 - rows[0].y0)
+                    if status == "found":
+                        return status, pos
+                    fallback = "down"
+                elif not nexts:
+                    fallback = "down"   # group runs past the bottom edge
+        # 3) The group's heading may have scrolled off the top: rows above the first visible heading
+        #    belong to the feed source that comes before it.
+        grp, stat = norm(rec.source), norm(rec.stat)
+        if grp in FEED_ORDER:
+            heads = sorted((b for b in labels if norm(b.text) in FEED_ORDER), key=lambda b: b.cy)
+            if heads:
+                first = heads[0]
+                idx = FEED_ORDER.index(norm(first.text))
+                if idx > 0 and FEED_ORDER[idx - 1] == grp:
+                    rows = [b for b in labels if b.cy < first.cy - 20 and norm(b.text) == stat]
+                    if rows:
+                        status, pos = self._cost_on_row(inside, rows[-1].cy, rows[-1].y1 - rows[-1].y0)
+                        if status == "found":
+                            return status, pos
+                    else:
+                        return "up", None
+        return fallback, None
+
+    def _cost_on_row(self, inside, row_cy, row_h=10.0):
+        """Cost button on a row. Its price sits slightly above the row centre with the 'Lv 2' line under it,
+        so take the topmost number in the row band."""
+        tol = max(14.0, row_h * 1.4)
+        right_side = self.panel_x0 + self.width * 0.70
+        costs = [b for b in inside if b.x0 > right_side and abs(b.cy - row_cy) < tol
+                 and "/" not in b.text and strict_amount(b.text) is not None and "levelall" not in norm(b.text)]
+        if not costs:
+            return "down", None   # cost cut off at the bottom edge
+        cost = min(costs, key=lambda b: b.cy)
+        return "found", (cost.cx, cost.cy)
+
+
+def read_best_buy(boxes, H, panel_x0, width):
+    """Parse the BEST AE BUY box out of OCR boxes: the first two words under the heading and the cost."""
+    research = next((b for b in boxes if norm(b.text) == "research"), None)
+    anchor = next((b for b in boxes if "bestae" in norm(b.text)), None) or research
+    if not anchor:
+        return None
+    right_limit = research.x0 - 5 if research else panel_x0 + width * 0.5
+    below = sorted((b for b in boxes
+                    if b.y0 > anchor.y1 - 2 and b.y0 < anchor.y1 + H * 0.12 and b.x0 < right_limit),
+                   key=lambda b: b.y0)
+    words = [b.text for b in below if re.search(r"[A-Za-z]{2,}", b.text) and strict_amount(b.text) is None
+             and not re.search(r"\bready\b|^open$", b.text, re.IGNORECASE)]
+    costs = [strict_amount(b.text) for b in below if strict_amount(b.text) is not None]
+    if len(words) < 2 or not costs:
+        return None
+    return Recommendation(words[0], words[1], costs[0])
+
+
+def merged_labels(boxes):
+    """Row labels can wrap over two lines ("CAPTURE" / "RADIUS"); join stacked boxes."""
+    words = sorted((b for b in boxes if re.search(r"[A-Za-z]", b.text) and strict_amount(b.text) is None),
+                   key=lambda b: (b.y0, b.x0))
+    out = list(words)
+    for i, a in enumerate(words):
+        for b in words[i + 1:]:
+            h = a.y1 - a.y0
+            if abs(b.x0 - a.x0) < 8 and 0 <= b.y0 - a.y1 < h * 0.9:
+                out.append(Box(a.text + " " + b.text, min(a.x0, b.x0), a.y0, max(a.x1, b.x1), b.y1))
+                break
+    return out
+
+
+def find_gold_rows(img, label_x, top, bottom):
+    """Y centres of the game's gold 'recommended' bar(s) in the upgrade list.
+
+    The bar is a narrow vertical stripe just left of the row labels. Flying light streaks are
+    horizontal, so rows where the gold is wide are ignored."""
+    if img is None or label_x is None:
+        return []
+    W, H = img.size
+    s = W / REF_WIDTH
+    x0, x1 = int(max(0, label_x - 26 * s)), int(label_x - 2 * s)
+    y0, y1 = int(max(0, top)), int(min(H, bottom))
+    if x1 <= x0 or y1 <= y0:
+        return []
+    a = np.asarray(img.crop((x0, y0, x1, y1)).convert("RGB")).astype(int)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    gold = (r > 100) & (g > 70) & (r >= g) & (g > b) & (r - b > 45)
+    per_row = gold.sum(axis=1)
+    hit = (per_row >= 1) & (per_row <= max(6, int(6 * s)))
+    rows, start = [], None
+    for i, h in enumerate(list(hit) + [False]):
+        if h and start is None:
+            start = i
+        elif not h and start is not None:
+            if i - start >= 26 * s:
+                rows.append(y0 + (start + i) / 2.0)
+            start = None
+    return rows
+
+
+class UpgradePanel:
+    """Reads the right-hand Upgrades panel."""
+
+    def __init__(self, ocr):
+        self.ocr = ocr
+
+    def read(self, img):
+        W, H = img.size
+        x0 = int(W * PANEL_X0)
+        boxes = self.ocr.read(img.crop((x0, 0, W, H)), offset=(x0, 0))
+        # list sits between the "1x 3x 5x MAX" row and "RUN MODIFIERS"
+        mx = [b for b in boxes if norm(b.text) == "max"]
+        rm = [b for b in boxes if norm(b.text).startswith("runmod")]
+        top = max(b.y1 for b in mx) + 4 if mx else H * 0.34
+        bottom = min(b.y0 for b in rm) - 4 if rm else H * 0.79
+        return Panel(boxes, top, bottom, x0, x0, W - x0, img)
+
+    def read_best_buy(self, img):
+        """OCR only the small bottom-right area that holds the Best AE Buy box."""
+        W, H = img.size
+        region = (int(W * PANEL_X0), int(H * BEST_BUY_Y0), W, H)
+        boxes = self.ocr.read(img.crop(region), offset=region[:2])
+        return read_best_buy(boxes, H, region[0], W - region[0])

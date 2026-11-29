@@ -1,54 +1,50 @@
 {
     // Press F5 (or Ctrl+F5 to run without the debugger) and pick a configuration.
-    // The environment in .venv is created / updated automatically before each launch.
+    // Create the .venv first: Ctrl+Shift+P -> "Python: Create Environment" (see README.md).
     "version": "0.2.0",
     "configurations": [
         {
             "name": "Bot: run",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/blackhole_bot.py",
+            "module": "blackhole_bot",
             "args": [],
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
-            "preLaunchTask": "Set up Python environment",
             "justMyCode": true
         },
         {
             "name": "Bot: run (foreground clicks)",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/blackhole_bot.py",
+            "module": "blackhole_bot",
             "args": ["--foreground"],
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
-            "preLaunchTask": "Set up Python environment",
             "justMyCode": true
         },
         {
             "name": "Bot: run + debug screenshots",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/blackhole_bot.py",
+            "module": "blackhole_bot",
             "args": ["--debug"],
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
-            "preLaunchTask": "Set up Python environment",
             "justMyCode": true
         },
         {
             "name": "Bot: custom arguments",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/blackhole_bot.py",
+            "module": "blackhole_bot",
             "args": "${command:pickArgs}",
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
-            "preLaunchTask": "Set up Python environment",
             "justMyCode": true
         }
     ]
