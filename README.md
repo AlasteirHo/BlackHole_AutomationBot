@@ -1,6 +1,6 @@
 # Black Hole Bot
 
-An auto-buyer for the Windows game **How To Grow A Black Hole**. It reads the game window with OCR and clicks for you:
+An auto-buyer for the Windows game [**How To Grow a Black Hole**](https://store.steampowered.com/app/4562150/How_To_Grow_a_Black_Hole/). It reads the game window with OCR and clicks for you:
 
 - Buys whatever the game shows in its **BEST AE BUY** box (always in 1x mode; **LEVEL ALL** is never clicked).
 - Unlocks the next feed source as soon as you can afford it.
@@ -12,6 +12,7 @@ By default the clicks are sent in the background, so the game can sit behind oth
 
 ## Requirements
 
+- [How To Grow a Black Hole](https://store.steampowered.com/app/4562150/How_To_Grow_a_Black_Hole/) on Steam, installed and running
 - Windows 10 or 11
 - Python 3.10 or newer ([python.org](https://www.python.org/downloads/), or Miniconda/Anaconda)
 - [Visual Studio Code](https://code.visualstudio.com/) with the **Python** extension (VS Code offers to install it when you open the folder)
