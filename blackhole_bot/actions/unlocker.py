@@ -16,7 +16,13 @@ class FeedUnlocker:
         self.feed_sources = feed_sources
         self.failed_cost, self.retry_at = None, 0.0
         self.last_img = None   # last capture taken while checking an unlock
-        self.seen_cost = None  # price on the last 'Unlock for N' button seen (compact mode visits on it)
+        self.seen_cost = None  # price on the last 'Unlock for N' button seen (the bot checks early once AE reaches it)
+        self.next_cost = None  # price read while checking a click went through
+
+    def ready(self, ae):
+        """Worth checking now: AE has reached the last unlock price seen and nothing says to wait."""
+        return (self.seen_cost is not None and ae is not None and ae >= self.seen_cost
+                and not (self.seen_cost == self.failed_cost and time.time() < self.retry_at))
 
     def try_unlock(self, img, ae):
         """Returns True if it unlocked a feed source (checked on screen afterwards)."""
@@ -30,8 +36,12 @@ class FeedUnlocker:
             if cost is None:
                 return False
         self.seen_cost = cost
-        if ae is None or ae < cost or self.feed_sources.needs_more(boxes, pos):
-            return False   # the panel's "Need N more energy" wins over a misread AE in the top bar
+        if ae is None or ae < cost:
+            return False
+        if self.feed_sources.needs_more(boxes, pos):
+            # The panel's "Need N more energy" wins over a misread AE in the top bar. Don't hurry back.
+            self.failed_cost, self.retry_at = cost, time.time() + RETRY_SECONDS
+            return False
         if cost == self.failed_cost and time.time() < self.retry_at:
             return False
         self.win.click(*pos)
@@ -46,7 +56,8 @@ class FeedUnlocker:
             self.failed_cost, self.retry_at = cost, time.time() + RETRY_SECONDS
             return False
         self.failed_cost = None
-        self.seen_cost = None
+        # The next source's button appears in its place: its price lets the bot come back for it quickly.
+        self.seen_cost = self.next_cost if self.next_cost != cost else None
         log(f"Unlocked next feed source for {cost:,.0f} AE")
         return True
 
@@ -57,6 +68,7 @@ class FeedUnlocker:
         if img is None:
             return False
         cost2, pos2, _ = self.feed_sources.find_unlock(img)
+        self.next_cost = cost2
         return cost2 == cost and pos2 is not None and abs(pos2[1] - pos[1]) < 15
 
     def _peek(self, img, boxes):

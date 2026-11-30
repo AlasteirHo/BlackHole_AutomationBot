@@ -1,6 +1,8 @@
 import time
 from dataclasses import dataclass
 
+import numpy as np
+
 from .. import debug
 from .. import layout
 from ..config import MAX_SCROLL_STEPS, SCROLL_SETTLE
@@ -8,16 +10,19 @@ from ..logger import log
 from ..parsing import norm
 from ..screens import find_gold_rows
 
-VERIFY_DELAY = 0.25     # seconds for the game to redraw a row after a click
+VERIFY_DELAY = 0.3      # longest wait for a clicked row to redraw (it usually starts within ~0.1 s)
 BURST_MAX = 5           # most clicks on one row in a burst (kept small: no need to hammer the button)
-BURST_RATIO = 2.0       # one click per this many times the item's cost in AE (levels get dearer as you buy)
+BURST_RATIO = 1.0       # one click per this many times the item's cost in AE (late in a run AE piles up
+                        # faster than one level per pick spends it; clicks it can't afford do nothing)
 BURST_GAP = 0.05        # seconds between the clicks of a burst
 BLOCK_AFTER = 3         # clicks in a row that buy nothing before the bot pauses on that row
 BLOCK_SECONDS = 3.0     # how long it waits before trying that row again (often it just needs more AE)
-# Ways to scroll the upgrade list, tried in this order until one moves it.
-SCROLL_METHODS = ("wheel-top", "wheel-render", "scrollbar")
+# Ways to scroll the upgrade list, tried in this order until one moves it. Dragging the scrollbar thumb
+# goes any distance in one move and the list doesn't animate; the wheel is often ignored by the game.
+SCROLL_METHODS = ("drag", "wheel-top", "wheel-render", "scrollbar")
 NOTCH_PX = 87.0         # list pixels one wheel notch scrolls, in reference pixels (first guess; learned while running)
 MAX_BURST = 8           # notches sent at once (the game drops bigger bursts)
+TAB_SWITCH = 0.1        # seconds for the list to show another tab (measured ~70 ms)
 
 
 @dataclass
@@ -61,6 +66,7 @@ class UpgradeBuyer:
         self.ae = None            # latest AE read from the top bar (set by the bot every few seconds)
         self.cost = None          # cost of the current recommendation
         self.last_levels = 1      # levels bought by the last successful click / burst
+        self.hopped = None        # recommendation the bot last jumped to without reading the list
 
     # -- setup ---------------------------------------------------------------- #
     def prepare(self):
@@ -77,6 +83,9 @@ class UpgradeBuyer:
         self.headings.clear()
         self.notch_px.clear()
         self.mode_set = False     # select 1x again in case the collapse reset it
+        # Back to dragging the thumb: a scroll test on the short list at the start of a run can wrongly
+        # rule it out. If it really doesn't work, the first scroll that doesn't move switches again.
+        self.scroll_method = SCROLL_METHODS[0]
 
     def snapshot(self):
         img = self.win.capture()
@@ -117,7 +126,8 @@ class UpgradeBuyer:
         if result == "bought":
             self.quick_buys += self.last_levels
             if time.time() - self.last_quick_log > 10:
-                log(f"Quick-bought {self.quick_buys} highlighted upgrades (total {self.bought})")
+                ae = f", AE ~{self.ae:,.0f}" if self.ae is not None else ""
+                log(f"Quick-bought {self.quick_buys} highlighted upgrades (total {self.bought}{ae})")
                 self.quick_buys, self.last_quick_log = 0, time.time()
         elif result == "waiting":
             time.sleep(0.5)
@@ -125,11 +135,13 @@ class UpgradeBuyer:
 
     def buy(self, rec, img):
         """Find the recommended row (scrolling / switching tabs if needed) and click its price.
-        Returns True only if the purchase went through."""
+        Returns True only if the purchase went through, None if it only moved the list to the row."""
         if str(rec) != str(self.last_rec):
             log(f"Best AE buy: {rec}")
             self.last_rec = rec
         self.cost = rec.cost
+        if self._hop(rec):
+            return None    # the row is on screen now: the next frame's quick buy clicks it
         panel = self.upgrades.read(img)
         self.last_frame = (img, panel)
         self._note_headings(panel)
@@ -162,6 +174,37 @@ class UpgradeBuyer:
             time.sleep(0.5)
         return False
 
+    def _hop(self, rec):
+        """Go straight to where this row was last seen: a tab click and one thumb drag, no OCR. The game's
+        gold highlight then marks the row and quick_buy clicks it from the pixels. Tried once per
+        recommendation; if the row isn't there, the next frame searches with OCR as usual.
+        Returns True if it went there (switched tab and/or scrolled)."""
+        place = self._place_of(rec)
+        panel = self.last_frame[1]
+        if not place or panel is None or self.layout is None or self.hopped == str(rec):
+            return False
+        self.hopped = str(rec)
+        tab, top = place
+        switched = tab != self.current_tab
+        if switched and not self._click_tab(panel, tab):
+            return False
+        return self._jump(panel, top, read=False) or switched
+
+    def _row_changed(self, img, x, y):
+        """A capture taken once the clicked row has redrawn (its pixels change ~70-110 ms after a purchase),
+        or after VERIFY_DELAY if nothing changed. The OCR afterwards decides whether it bought."""
+        s = layout.scale(img)
+        box = (int(x - 50 * s), int(y - 12 * s), int(min(img.width, x + 55 * s)), int(y + 26 * s))
+        before = np.asarray(img.crop(box), dtype=np.int16)
+        deadline = time.time() + VERIFY_DELAY
+        while True:
+            time.sleep(0.02)
+            shot = self.win.capture()
+            if shot is None or shot.size != img.size or time.time() > deadline:
+                return shot
+            if np.abs(np.asarray(shot.crop(box), dtype=np.int16) - before).mean() > 2.0:
+                return shot
+
     def _clicks_for(self, cost):
         """How many times to click: once normally, more when AE has piled up far beyond the cost.
         Clicks the game can't afford do nothing, so a misread AE only wastes a fraction of a second."""
@@ -182,8 +225,7 @@ class UpgradeBuyer:
             if i:
                 time.sleep(BURST_GAP)
             self.win.click(x, y)
-        time.sleep(VERIFY_DELAY)
-        after_img = self.win.capture()
+        after_img = self._row_changed(img, x, y)
         after, lv_after, _ = self.upgrades.read_row(after_img, x, y) if after_img is not None else (before, None, None)
         if after != before:
             levels = 1
@@ -215,8 +257,7 @@ class UpgradeBuyer:
             self._remember(key)
             return pos
         # Seen this row before, or at least its group heading: go straight there.
-        place = self.places.get(key) or next(
-            (self.headings[k] for k in key if k in self.headings and k not in ("mass", "rate", "yield")), None)
+        place = self._place_of(rec)
         if place:
             pos = self._go_to_place(rec, place, panel)
             if pos:
@@ -266,6 +307,12 @@ class UpgradeBuyer:
             if status == "found":
                 return pos
         return None
+
+    def _place_of(self, rec):
+        """(tab, thumb top) where this row was last found, or where its group heading is at the top."""
+        key = (norm(rec.source), norm(rec.stat))
+        return self.places.get(key) or next(
+            (self.headings[k] for k in key if k in self.headings and k not in ("mass", "rate", "yield")), None)
 
     def _go_to_place(self, rec, place, panel):
         """Switch to the tab and scroll to the thumb position where this row was found last time."""
@@ -372,9 +419,19 @@ class UpgradeBuyer:
         return False
 
     # -- scrolling ------------------------------------------------------------ #
-    def _scroll(self, panel, notches):
-        """Scroll the upgrade list; notches > 0 scrolls down."""
-        if self.scroll_method == "scrollbar":
+    def _scroll(self, panel, notches, cur=None):
+        """Scroll the upgrade list; notches > 0 scrolls down. `cur`: the thumb now, if just read."""
+        if self.scroll_method == "drag":
+            cur = cur or self._thumb_now(panel)
+            if cur is not None:
+                mid = (cur[0] + cur[1]) / 2
+                lay = layout.get(*self.win.client_size())
+                t0, t1 = panel.track(lay)
+                # no further than just past either end of the track (the game stops the thumb there)
+                d = notches * self._per_notch(panel, cur)
+                d = max(t0 - cur[0] - 20 * lay.scale, min(t1 - cur[1] + 20 * lay.scale, d))
+                self.win.drag(lay.right_scroll_x, mid, mid + d)
+        elif self.scroll_method == "scrollbar":
             x, y = panel.scroll_arrow(down=notches > 0)
             for _ in range(abs(notches) * 3):
                 self.win.click(x, y)
@@ -391,6 +448,9 @@ class UpgradeBuyer:
         """Wait for the list's smooth scroll to finish: until the scrollbar thumb is still in two captures
         in a row (usually ~0.15 s). Without a scrollbar, waits the fixed SCROLL_SETTLE.
         Returns the thumb's final (top, bottom), or None."""
+        if self.scroll_method == "drag":
+            time.sleep(0.03)   # a drag doesn't animate: the list is in place as soon as the drag ends
+            return self._thumb_now(panel)
         time.sleep(0.08)
         deadline = time.time() + SCROLL_SETTLE + 0.3
         last = None
@@ -405,24 +465,23 @@ class UpgradeBuyer:
             time.sleep(0.03)
         return last
 
-    def _jump(self, panel, target):
+    def _jump(self, panel, target, read=True):
         """Scroll until the thumb's top is at `target` (or as far as the list goes), watching only pixels,
-        then read the list once. Returns the new Panel, or None if the list has no readable scrollbar."""
+        then read the list once. Returns the new Panel, or None if the list has no readable scrollbar.
+        With read=False, returns whether it scrolled at all."""
         cur = self._thumb_now(panel)
         if cur is None:
             return None
-        switched = False
+        switched = scrolled = False
         for _ in range(10):
-            # Wheel: the thumb moves (list pixels scrolled) x (thumb length / visible list height).
-            # Scrollbar arrows move it further per "notch" (3 clicks); both are learned as the bot runs.
-            s = layout.scale(panel.img) if panel.img is not None else 1.0
-            guess = NOTCH_PX * s * (cur[1] - cur[0]) / max(1.0, panel.list_bottom - panel.list_top)
-            per = self.notch_px.get(self.scroll_method) or guess
+            per = self._per_notch(panel, cur)
             n = round((target - cur[0]) / per)
             if n == 0:
                 break
-            n = max(-MAX_BURST, min(MAX_BURST, n))
-            self._scroll(panel, n)
+            if self.scroll_method != "drag":   # a drag goes all the way in one move
+                n = max(-MAX_BURST, min(MAX_BURST, n))
+            self._scroll(panel, n, cur)
+            scrolled = True
             new = self._settle(panel)
             if new is None:
                 return None
@@ -443,8 +502,17 @@ class UpgradeBuyer:
             if 0.5 < abs(moved) / (abs(n) * per) < 1.5 and not panel.at_end(new, down=n > 0):
                 self.notch_px[self.scroll_method] = abs(moved) / abs(n)   # a full move, not cut short
             cur = new
+        if not read:
+            return scrolled
         _, p = self.snapshot()
         return p
+
+    def _per_notch(self, panel, cur):
+        """How far the thumb moves per scroll "notch". Wheel: (list pixels scrolled) x (thumb length /
+        visible list height). Scrollbar arrows move it further per "notch" (3 clicks). Learned as the bot runs."""
+        s = layout.scale(panel.img) if panel.img is not None else 1.0
+        guess = NOTCH_PX * s * (cur[1] - cur[0]) / max(1.0, panel.list_bottom - panel.list_top)
+        return self.notch_px.get(self.scroll_method) or guess
 
     def _position(self, panel):
         """How far the list is scrolled: the thumb position when there is a scrollbar, else the OCR text."""
@@ -482,7 +550,7 @@ class UpgradeBuyer:
         spot = (lay.feed_tab if name == "feed sources" else lay.black_hole_tab) if lay else None
         if spot:
             self.win.click(*spot)
-            time.sleep(SCROLL_SETTLE)
+            time.sleep(TAB_SWITCH)
             self.current_tab = name
             return True
         b = panel.find_tab(name)
@@ -493,7 +561,7 @@ class UpgradeBuyer:
             b = fresh.find_tab(name) if fresh is not None else None
         if b:
             self.win.click(b.cx, b.cy)
-            time.sleep(SCROLL_SETTLE)
+            time.sleep(TAB_SWITCH)
             self.current_tab = name
             return True
         return False

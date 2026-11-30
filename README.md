@@ -134,12 +134,12 @@ The loop runs many times a second. Each pass:
 
 1. Checks the `F8` / `F10` hotkeys. Every 2 seconds it also looks for a `STOP` file.
 2. Takes a screenshot.
-3. Every 5 seconds (`--unlock-every`), does the less frequent checks, in this order:
+3. Every 5 seconds (`--unlock-every`), or every second while your AE covers the last unlock price it saw, does the less frequent checks, in this order:
    - reads Accretion Energy (AE) and Curvature from the top bar;
-   - **research**, if Curvature has gone up since the last research visit;
-   - **collapse screens**, if a skip or continue prompt is showing;
-   - **collapse button**, only with `--collapse`;
-   - **unlocking a feed source**, if one is affordable.
+   - **unlocking a feed source**, if one is affordable;
+   - **research**, if Curvature has gone up since the last research visit and something probably fits (see below);
+   - **collapse screens**, if a skip or continue prompt is showing (only looked for while the Best AE Buy box is empty);
+   - **collapse button**, only with `--collapse`.
 4. **Fast path:** buys the highlighted upgrade straight from the pixels (below).
 5. **Slow path:** reads the Best AE Buy box, finds that row in the list and clicks it.
 
@@ -155,11 +155,11 @@ The game picks the best-value upgrade itself and shows it in the **BEST AE BUY**
    2. **Names.** It finds the group heading (such as `Gravel`) and then the row name (such as `Rate`) below it, before the next heading. Black Hole upgrades are named the other way round (upgrade first, then group), so both orders are tried. Names that wrap onto two lines, such as "CAPTURE / RADIUS", are joined first.
    3. **Heading off the top.** If the group's heading has scrolled out of view, the bot uses the known order of feed sources (Dust, Sand, Gravel, Pebbles, …) to work out which group the rows at the top of the list belong to.
 3. **Scroll or switch tabs if needed.** If the row isn't visible but its group is, it scrolls one notch towards it and looks again. If the bot has seen the row, or its group heading (such as `Gravel` or `Accretion`), since the last collapse, it switches to that tab and scrolls straight back to that spot (see **Scrollbar** below). Otherwise it searches the tabs. It tries **Feed Sources** first for `Mass` / `Rate` / `Yield` items and **Black Hole** first for everything else. On each tab it scrolls to the top, then works down in small steps (at most 12). It stops when the list stops moving or when the Best AE Buy box changes, for example because the game's own AUTO-BUY bought the item first. Small spelling slips in the text reader ("OverchargeToleran" against "Overcharge Tolarans") still count as the same item. If the row still can't be found, it logs that (and with `--debug` saves a screenshot to `debug/not_found_N.png`).
-4. **Click and check.** It clicks the price button on that row. At startup it selects the `1x` buy mode, so each click buys one level. (The text reader usually can't read the small `1×` label, so the bot clicks one button to the left of `3x`.) If the buttons aren't visible at startup, for example because another screen is open, it tries again on the next read of the panel, and again after each collapse. It then re-reads that row's price and level. The purchase only counts, and is only logged as `Bought …`, if they changed.
+4. **Click and check.** It clicks the price button on that row. At startup it selects the `1x` buy mode, so each click buys one level. (The text reader usually can't read the small `1×` label, so the bot clicks one button to the left of `3x`.) If the buttons aren't visible at startup, for example because another screen is open, it tries again on the next read of the panel, and again after each collapse. It then re-reads that row's price and level as soon as the row's pixels change (usually within 0.1 seconds, at most 0.3). The purchase only counts, and is only logged as `Bought …`, if they changed.
 
 **When the game won't sell it.** The bot always follows the game's recommendation and never buys something else instead. Sometimes the game recommends an upgrade that a click can't buy right now, for example one that has reached the end of its tier. Most often it's simply an upgrade you can't afford yet. After 3 clicks that change nothing, the bot logs it once and stops clicking that row. It tries again every 3 seconds, and carries on as soon as the purchase goes through or the recommendation changes.
 
-**Scrolling.** There are three ways to scroll the list: a mouse-wheel message to the game's main window, a mouse-wheel message to its inner input window, or clicks on the list's scrollbar arrows. At startup the bot tries each in turn and keeps the first one that moves the list. The game sometimes ignores wheel messages, for example while you're using it, so whenever a scroll doesn't move the list, and the scrollbar shows the list isn't already at its end, the bot tests them again and switches.
+**Scrolling.** There are four ways to scroll the list: dragging the scrollbar thumb, a mouse-wheel message to the game's main window, a mouse-wheel message to its inner input window, or clicks on the list's scrollbar arrows. Dragging comes first: it moves the list any distance in one go and the list doesn't animate, so the bot can carry on straight away. At startup the bot tries each in turn and keeps the first one that moves the list. The game sometimes ignores wheel messages, for example while you're using it, so whenever a scroll doesn't move the list, and the scrollbar shows the list isn't already at its end, the bot tests them again and switches.
 
 **Scrollbar.** The position of the list's scrollbar thumb shows how far the list is scrolled, and the bot can read it from the pixels without OCR. It uses the thumb to:
 - tell when a smooth scroll has finished (the thumb stops moving, usually after about 0.15 seconds) instead of always waiting a fixed time;
@@ -169,25 +169,25 @@ The game picks the best-value upgrade itself and shows it in the **BEST AE BUY**
 **Tooltips.** After each background click or scroll, the bot moves its (invisible) mouse to an empty spot beside the `UPGRADES` heading. Otherwise the game shows the tooltip of whatever the mouse was last over, and that tooltip can cover the tab buttons.
 
 **Buying several levels at once.** When AE has piled up far beyond the item's price, the bot clicks the price
-button a few times in a row (one click for every 2× the price you have, at most 5 clicks, 0.05 seconds apart)
+button a few times in a row (one click for every multiple of the price you have, at most 5 clicks, 0.05 seconds apart)
 instead of once. It reads the row's level before and after, so it knows exactly how many levels it bought.
 Clicks you can't afford do nothing in the game. The price comes from the row itself, because the lightning
 icon in the BEST AE BUY box is often read as a leading "4". AE is re-read from the top bar every 2 seconds.
 
-**Fast path.** After the first successful purchase, the bot remembers where the list is and where the price buttons are (`ListLayout`). On later passes it only looks for the gold bar in the screenshot. If exactly one is visible, it clicks the price at that height straight away, without reading the whole panel, and checks the row's price and level as above. That's the reason it can buy several upgrades a second. After a collapse it forgets the layout and the remembered row positions, and learns them again.
+**Fast path.** After the first successful purchase, the bot remembers where the list is and where the price buttons are (`ListLayout`). On later passes it only looks for the gold bar in the screenshot. If exactly one is visible, it clicks the price at that height straight away, without reading the whole panel, and checks the row's price and level as above. That's the reason it can buy several upgrades a second. When the recommended row isn't on screen but the bot has seen it (or its group heading) before, it switches tab and drags the list straight there without reading the panel, and the next screenshot's gold bar shows the row, so the fast path buys it. Only if the row isn't there does it fall back to the slow path. After a collapse it forgets the layout and the remembered row positions, and learns them again.
 
 ### 4. Unlocking feed sources (`FeedUnlocker`)
 
-A new feed source is worth more than one upgrade level, so unlocking comes first. The bot reads the left Feed Sources panel for an `Unlock for N` button. If your AE is at least `N`, and the panel doesn't say "Need N more energy" above the button (that text wins over a misread AE in the top bar), it clicks it. It then checks twice that the button has gone, starting 0.8 seconds after the click, because the button takes a moment to disappear. If it's still there (with `--debug` it also saves `debug/unlock_failed.png`), the bot logs that the unlock didn't go through and waits 10 seconds before trying again. If no unlock button is visible, the next source to unlock has scrolled out of view. On each check (every 5 seconds) the bot scrolls the left panel a few notches towards it: up if locked sources (`LOCKED`, "Unlock the previous feed source first") are showing, because the button sits above them, otherwise down. If the wheel doesn't move the panel, it clicks the panel's scrollbar arrows instead.
+A new feed source is worth more than one upgrade level, so unlocking comes first. The bot reads the left Feed Sources panel for an `Unlock for N` button. If your AE is at least `N`, and the panel doesn't say "Need N more energy" above the button (that text wins over a misread AE in the top bar), it clicks it. It then checks twice that the button has gone, starting 0.8 seconds after the click, because the button takes a moment to disappear. If it's still there (with `--debug` it also saves `debug/unlock_failed.png`), the bot logs that the unlock didn't go through and waits 10 seconds before trying again. Reading the panel takes a moment, so while your AE is below the last unlock price seen, the bot only looks every 30 seconds; once AE reaches it, it checks every second, and after an unlock it goes straight on to the next one if you can afford it. If no unlock button is visible, the next source to unlock has scrolled out of view. On each check (every 5 seconds) the bot scrolls the left panel a few notches towards it: up if locked sources (`LOCKED`, "Unlock the previous feed source first") are showing, because the button sits above them, otherwise down. If the wheel doesn't move the panel, it clicks the panel's scrollbar arrows instead.
 
 ### 5. Curvature Research (`Researcher`)
 
-Research is checked when the Curvature in the top bar is higher than what was left after the last visit. That value is saved in `state.json`, so it survives restarts. On each visit the bot:
+Research is checked when the Curvature in the top bar is higher than what was left after the last visit. That value is saved in `state.json`, so it survives restarts. A visit that buys nothing takes 15-30 seconds away from buying upgrades, so the bot only goes when the game's counter next to the Best AE Buy box shows research as ready ("RESEARCH 2 ready"), or Curvature has reached the cheapest item it saw on the last visit. The counter alone isn't enough: it leaves out the repeatable items, so it can say "0 ready" when one of those fits. On each visit the bot:
 
 1. Clicks **Curvature Research** (unless it's already open, for example because the bot was stopped mid-visit) and reads "N available to spend". It uses the number the text reader finds next to that label. Only if there is none, which happens with a lone single digit, it re-reads just that spot.
 2. Goes through each section tab: All, Array Architecture, Horizon Physics, Collapse Engineering, Operations. On each tab it reads the cost labels on the map (`N Curvature`) and clicks the cheapest item it can afford and hasn't tried yet.
 3. Reads the details panel. The **Purchase for N** button only appears when you can afford the item. If the description is long, the button can be below the edge, so the bot scrolls the panel down. It checks the real price on the button before clicking, and skips items that cost more than you have.
-4. Repeats while something still fits (up to 10 buys per section), then closes the screen with the X in the top-right corner and saves the Curvature left over. If it bought nothing, it saves the top bar's value instead when that's higher. That way a misread can't send it straight back in a loop (a misread "28" as "2" once made it reopen Research every few seconds and stop buying upgrades).
+4. Repeats while something still fits (up to 10 buys per section). It notes the cheapest item in each section (saved in `state.json`) and skips a section while Curvature is below that. After each click it waits only until the screen stops moving (about half a second) instead of a fixed time. Then it closes the screen with the X in the top-right corner and saves the Curvature left over. If it bought nothing, it saves the top bar's value instead when that's higher. That way a misread can't send it straight back in a loop (a misread "28" as "2" once made it reopen Research every few seconds and stop buying upgrades).
 
 If the bot starts while the research screen is open, the top bar is hidden. In that case it finishes the visit, which closes the screen.
 
@@ -198,7 +198,7 @@ The game collapses by itself, and the bot gets through the screens that follow:
 - **"Hold to skip".** It holds the left mouse button in the middle of the window for 3 seconds, then checks again. It tries up to 5 times.
 - **"Collapse complete" / "Click to continue".** It clicks the **CONTINUE** button, or the middle of the screen if it can't find the button.
 
-These prompts are checked every 5 seconds, and also after the Best AE Buy box has been empty for 3 seconds, since an empty box often means a collapse screen is waiting.
+These prompts are looked for while the Best AE Buy box is empty (every 5 seconds, and after it has been empty for 3 seconds), since an empty box often means a collapse screen is waiting.
 With `--collapse`, the bot also clicks the **Collapse** button itself as soon as it appears, then skips the animation. If the button is still there after 3 tries, it waits 2 minutes before trying again.
 
 ### 7. Clicking without taking over your mouse (`GameWindow`)
@@ -241,7 +241,7 @@ the recommended row, and on the group headings to know which way to scroll.
 These are listed in `.gitignore`, so they stay out of the repository:
 
 - `bot.log`: the run log
-- `state.json`: how much Curvature was left after the last research visit
+- `state.json`: how much Curvature was left after the last research visit, and the cheapest item seen in each research section
 - `layout.json`: the screen layout found for your window size(s), see **Screen layout** below
 - `debug/`: troubleshooting screenshots, only written with `--debug` (to avoid needless disk writes)
 

@@ -200,7 +200,7 @@ def read_best_buy(boxes, H, panel_x0, width, img=None):
                    key=lambda b: b.y0)
     words = [b.text for b in below if re.search(r"[A-Za-z]{2,}", b.text) and strict_amount(b.text) is None
              and not re.search(r"\bready\b|^open$", b.text, re.IGNORECASE)]
-    costs = [strict_amount(b.text) for b in below if strict_amount(b.text) is not None]
+    costs = [c for c in (_box_cost(b.text) for b in below) if c is not None]
     if len(words) < 2 or not costs:
         return None
     if img is not None and len(words) > 2:
@@ -214,6 +214,32 @@ def read_best_buy(boxes, H, panel_x0, width, img=None):
         if name and group:
             return Recommendation(name, group, costs[0])
     return Recommendation(words[0], words[1], costs[0])
+
+
+def _box_cost(text):
+    """The cost under the Best AE Buy name. The lightning icon in front is sometimes read as a separate
+    character ("4 968"): drop it."""
+    value = strict_amount(text)
+    if value is None:
+        m = re.fullmatch(r"\s*\S\s+(\S+)\s*", text)
+        value = strict_amount(m.group(1)) if m else None
+    return value
+
+
+def research_ready(boxes):
+    """The RESEARCH box's "N ready": how many research items the Curvature you have can buy, or None if
+    it isn't on screen. OCR gives "0 ready" as one box, or the number as its own box just left of it."""
+    for b in boxes:
+        m = re.fullmatch(r"\s*(\d+)\s*ready\s*", b.text, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+        if norm(b.text) == "ready":
+            h = b.y1 - b.y0
+            n = next((a for a in boxes if re.fullmatch(r"\d+", a.text.strip())
+                      and abs(a.cy - b.cy) < h * 0.6 and 0 <= b.x0 - a.x1 < h * 3), None)
+            if n:
+                return int(n.text.strip())
+    return None
 
 
 def _brightness(img, b):
@@ -304,6 +330,7 @@ class UpgradePanel:
 
     def __init__(self, ocr):
         self.ocr = ocr
+        self.research_ready = None   # "N ready" beside the Best AE Buy box (research items you can afford)
 
     def read(self, img):
         W, H = img.size
@@ -336,4 +363,5 @@ class UpgradePanel:
         lay = layout.for_img(img)
         region = (int(lay.right_x0), int(lay.best_buy_y0), W, H)
         boxes = self.ocr.read(img.crop(region), offset=region[:2])
+        self.research_ready = research_ready(boxes)
         return read_best_buy(boxes, H, region[0], W - region[0], img)

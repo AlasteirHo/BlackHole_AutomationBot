@@ -145,9 +145,9 @@ class GameWindow:
         if self.background:
             lp = win32api.MAKELONG(tx & 0xFFFF, ty & 0xFFFF)
             win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lp)
-            time.sleep(0.03)
+            time.sleep(0.01)
             win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp)
-            time.sleep(0.04)
+            time.sleep(0.02)
             win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, lp)
             self._park(target)
         else:
@@ -183,6 +183,35 @@ class GameWindow:
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
             time.sleep(0.03)
             win32api.SetCursorPos(getattr(self, "_saved_cursor", (sx, sy)))
+
+    def drag(self, x, y_from, y_to, steps=3):
+        """Press at (x, y_from), move straight to (x, y_to) and release (e.g. a scrollbar thumb)."""
+        target, sx, sy, tx, ty = self._points(x, y_from)
+        if self.background:
+            def lp(y):
+                return win32api.MAKELONG(tx & 0xFFFF, self._points(x, y)[4] & 0xFFFF)
+            win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, lp(y_from))
+            time.sleep(0.02)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lp(y_from))
+            time.sleep(0.02)
+            for i in range(1, steps + 1):
+                win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON,
+                                     lp(y_from + (y_to - y_from) * i / steps))
+                time.sleep(0.01)
+            win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, lp(y_to))
+            self._park(target)
+        else:
+            old = win32api.GetCursorPos()
+            win32api.SetCursorPos((sx, sy))
+            time.sleep(0.03)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+            for i in range(1, steps + 1):
+                time.sleep(0.01)
+                win32api.SetCursorPos((sx, int(sy + (y_to - y_from) * i / steps)))
+            time.sleep(0.02)
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+            time.sleep(0.03)
+            win32api.SetCursorPos(old)
 
     def _park(self, target):
         """Move the background mouse to an empty spot (beside the Upgrades heading). Otherwise the game
