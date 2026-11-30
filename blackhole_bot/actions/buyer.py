@@ -58,8 +58,8 @@ class UpgradeBuyer:
         self.fail_key, self.fails = None, 0          # row that was clicked without effect, and how often
         self.blocked_key, self.blocked_until = None, 0.0
         self.warned_key = None
-        self.places = {}          # (source, stat) -> (tab, scrollbar thumb top) where that row was last found
-        self.headings = {}        # label -> (tab, thumb top that brings it to the top of the list)
+        self.places = {}          # (source, stat) -> (tab, list offset) where that row was last found
+        self.headings = {}        # label -> (tab, list offset that brings it to the top of the list)
         self.current_tab = None   # tab the bot last clicked (None = unknown)
         self.notch_px = {}        # scroll method -> how far the thumb moves per notch, learned from scrolls
         self.mode_set = False     # 1x buy mode selected (retried if the panel was hidden at startup)
@@ -67,6 +67,7 @@ class UpgradeBuyer:
         self.cost = None          # cost of the current recommendation
         self.last_levels = 1      # levels bought by the last successful click / burst
         self.hopped = None        # recommendation the bot last jumped to without reading the list
+        self.test_failed_at = 0.0  # when a scroll test last found that nothing moves the list
 
     # -- setup ---------------------------------------------------------------- #
     def prepare(self):
@@ -102,14 +103,14 @@ class UpgradeBuyer:
         thumb = panel.thumb() if panel is not None and self.current_tab else None
         if thumb is None:
             return
-        ratio = (thumb[1] - thumb[0]) / max(1.0, panel.list_bottom - panel.list_top)
+        now = self._offset(panel, thumb)
         s = layout.scale(panel.img)
         for b in panel.boxes:
             name = norm(b.text)
             if panel.list_top <= b.cy <= panel.list_bottom and len(name) >= 4 and name.isalpha() \
                     and name not in ("mass", "rate", "yield", "levelall"):
-                # thumb position that puts this label just below the top edge of the list
-                self.headings[name] = (self.current_tab, thumb[0] + (b.cy - panel.list_top - 20 * s) * ratio)
+                # list offset that puts this label just below the top edge of the list
+                self.headings[name] = (self.current_tab, now + b.cy - panel.list_top - 20 * s)
 
     # -- buying --------------------------------------------------------------- #
     def quick_buy(self, img):
@@ -184,11 +185,11 @@ class UpgradeBuyer:
         if not place or panel is None or self.layout is None or self.hopped == str(rec):
             return False
         self.hopped = str(rec)
-        tab, top = place
+        tab, offset = place
         switched = tab != self.current_tab
         if switched and not self._click_tab(panel, tab):
             return False
-        return self._jump(panel, top, read=False) or switched
+        return self._jump(panel, None, read=False, offset=offset) or switched
 
     def _row_changed(self, img, x, y):
         """A capture taken once the clicked row has redrawn (its pixels change ~70-110 ms after a purchase),
@@ -315,11 +316,11 @@ class UpgradeBuyer:
             (self.headings[k] for k in key if k in self.headings and k not in ("mass", "rate", "yield")), None)
 
     def _go_to_place(self, rec, place, panel):
-        """Switch to the tab and scroll to the thumb position where this row was found last time."""
-        tab, top = place
+        """Switch to the tab and scroll to where this row was found last time."""
+        tab, offset = place
         if tab != self.current_tab and not self._click_tab(panel, tab):
             return None
-        p = self._jump(panel, top)
+        p = self._jump(panel, None, offset=offset)
         if p is None:
             return None
         return self._find_on_tab(rec, p)
@@ -329,7 +330,7 @@ class UpgradeBuyer:
         panel = self.last_frame[1]
         thumb = panel.thumb() if panel is not None else None
         if self.current_tab is not None and thumb is not None:
-            self.places[key] = (self.current_tab, thumb[0])
+            self.places[key] = (self.current_tab, self._offset(panel, thumb))
 
     def _sweep(self, rec, panel):
         """Scroll the current tab from the top down looking for the row."""
@@ -384,7 +385,12 @@ class UpgradeBuyer:
                     status, pos = panel.locate(rec)
                     if status == "found":
                         return pos
-            self._scroll(panel, 1 if status in ("down", "up") else 2)
+            step = 1 if status == "up" else 2
+            thumb = panel.thumb()
+            if self.scroll_method == "drag" and thumb is not None:
+                # a drag can move any distance: three quarters of a screen per read, not ~1/8
+                step = 0.75 * (thumb[1] - thumb[0]) / self._per_notch(panel, thumb)
+            self._scroll(panel, step)
             self._settle(panel)
         return None
 
@@ -465,20 +471,27 @@ class UpgradeBuyer:
             time.sleep(0.03)
         return last
 
-    def _jump(self, panel, target, read=True):
+    def _jump(self, panel, target, read=True, offset=None):
         """Scroll until the thumb's top is at `target` (or as far as the list goes), watching only pixels,
         then read the list once. Returns the new Panel, or None if the list has no readable scrollbar.
+        `offset` instead of `target`: scroll the list to that many list pixels from its top (see _offset).
         With read=False, returns whether it scrolled at all."""
         cur = self._thumb_now(panel)
         if cur is None:
             return None
-        switched = scrolled = False
+        if offset is not None:
+            target = self._thumb_at(panel, cur, offset)
+        switched = scrolled = retried = False
         for _ in range(10):
             per = self._per_notch(panel, cur)
-            n = round((target - cur[0]) / per)
-            if n == 0:
-                break
-            if self.scroll_method != "drag":   # a drag goes all the way in one move
+            if self.scroll_method == "drag":
+                if abs(target - cur[0]) < 2:
+                    break
+                n = (target - cur[0]) / per    # exact: a drag can move any distance, not whole notches
+            else:
+                n = round((target - cur[0]) / per)
+                if n == 0:
+                    break
                 n = max(-MAX_BURST, min(MAX_BURST, n))
             self._scroll(panel, n, cur)
             scrolled = True
@@ -489,6 +502,10 @@ class UpgradeBuyer:
             if moved == 0:
                 if panel.at_end(cur, down=n > 0) or switched:
                     break                      # end of the list
+                if self.scroll_method == "drag" and not retried:
+                    retried = True             # right after a tab click the game can miss the first drag
+                    time.sleep(0.1)
+                    continue
                 # The game ignored the scroll (wheel messages are dropped while you use the game):
                 # find a way that works and carry on.
                 switched = True
@@ -502,10 +519,25 @@ class UpgradeBuyer:
             if 0.5 < abs(moved) / (abs(n) * per) < 1.5 and not panel.at_end(new, down=n > 0):
                 self.notch_px[self.scroll_method] = abs(moved) / abs(n)   # a full move, not cut short
             cur = new
+            if panel.at_end(new, down=n > 0) and (target - new[0]) * n > 0:
+                break   # reached the end of the list: it can't go further that way (saves a scroll)
         if not read:
             return scrolled
         _, p = self.snapshot()
         return p
+
+    @staticmethod
+    def _offset(panel, thumb):
+        """How far the list is scrolled, in list pixels from its top. Unlike the thumb's position this stays
+        right as the list gets longer (new feed sources add rows, and the thumb gets shorter)."""
+        visible = max(1.0, panel.list_bottom - panel.list_top)
+        return (thumb[0] - panel.track()[0]) * visible / max(1.0, thumb[1] - thumb[0])
+
+    @staticmethod
+    def _thumb_at(panel, thumb, offset):
+        """Where the thumb's top goes for the list to be scrolled `offset` list pixels (thumb: the thumb now)."""
+        visible = max(1.0, panel.list_bottom - panel.list_top)
+        return panel.track()[0] + offset * (thumb[1] - thumb[0]) / visible
 
     def _per_notch(self, panel, cur):
         """How far the thumb moves per scroll "notch". Wheel: (list pixels scrolled) x (thumb length /
@@ -527,6 +559,8 @@ class UpgradeBuyer:
         if panel.thumb() is None:
             log("Scroll test skipped: the list has no scrollbar right now")
             return
+        if time.time() - self.test_failed_at < 5:
+            return   # nothing moved the list moments ago (~3 s per test): don't test again yet
         for method in SCROLL_METHODS:
             self.scroll_method = method
             before = self._thumb_now(panel)
@@ -540,6 +574,7 @@ class UpgradeBuyer:
             if down or up:
                 return
         self.scroll_method = SCROLL_METHODS[0]
+        self.test_failed_at = time.time()
         log("Scroll test: the list did not move with any method (it may be too short to scroll, or covered)")
 
     # -- small helpers -------------------------------------------------------- #
